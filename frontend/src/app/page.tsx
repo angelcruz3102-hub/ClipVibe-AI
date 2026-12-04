@@ -2,7 +2,8 @@
 
 import { useState, useRef, useEffect, useMemo, useCallback } from "react";
 
-const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "https://clipvibe-ai.onrender.com").replace(/\/+$/, "");
+const API = (process.env.NEXT_PUBLIC_API_URL || "https://clipvibe-ai.onrender.com").replace(/\/$/, "");
+
 type Clip = {
   id: number;
   title: string;
@@ -154,7 +155,6 @@ function ViralHudPanel({
         boxSizing: "border-box",
       }}
     >
-      {/* Cabecera HUD */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
           <span
@@ -207,7 +207,6 @@ function ViralHudPanel({
         )}
       </div>
 
-      {/* Micro-métricas */}
       <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", fontSize: "10px", color: "#94A3B8" }}>
         <span style={{ padding: "2px 6px", borderRadius: "5px", background: "rgba(255,255,255,0.04)" }}>
           Gancho 3s: <strong style={{ color: "#E2E8F0" }}>{Math.min(99, avgScore + 3)}%</strong>
@@ -233,7 +232,6 @@ function ViralHudPanel({
         )}
       </div>
 
-      {/* Barras LED segmentadas por plataforma */}
       <div style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
         {PLATFORM_META.map((plat) => {
           const item = analysis.platforms?.[plat.key] || { score: 75, reason: "" };
@@ -259,7 +257,6 @@ function ViralHudPanel({
                 {plat.label}
               </span>
 
-              {/* 10 bloques LED */}
               <div style={{ display: "grid", gridTemplateColumns: "repeat(10, 1fr)", gap: "3px" }}>
                 {Array.from({ length: 10 }).map((_, idx) => {
                   const lit = idx < activeBlocks;
@@ -491,7 +488,6 @@ export default function Home() {
     [liveJobId, segmentCaptions]
   );
 
-  // Previsualización automática de Viral AI sin botón manual
   useEffect(() => {
     if (!liveJobId || liveSegmentItems.length === 0) return;
     liveSegmentItems.forEach((seg) => {
@@ -733,7 +729,6 @@ export default function Home() {
         fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
       }}
     >
-      {/* HEADER */}
       <header
         style={{
           borderBottom: "1px solid rgba(0,242,254,0.14)",
@@ -829,7 +824,6 @@ export default function Home() {
       </header>
 
       <div style={{ maxWidth: "1180px", margin: "0 auto", padding: "28px 20px 64px" }}>
-        {/* HERO Y BARRA DE URL */}
         <section style={{ textAlign: "center", marginBottom: "26px" }}>
           <h1
             style={{
@@ -935,7 +929,6 @@ export default function Home() {
           )}
         </section>
 
-        {/* CAPTURA DE DIRECTOS */}
         <section
           style={{
             marginBottom: "28px",
@@ -1039,7 +1032,6 @@ export default function Home() {
             </div>
           </div>
 
-          {/* TARJETAS PANORÁMICAS 19:6 DE FRAGMENTOS CAPTURADOS */}
           {liveSegmentItems.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
               {liveSegmentItems.map((seg, idx) => {
@@ -1066,7 +1058,6 @@ export default function Home() {
                       alignItems: "stretch",
                     }}
                   >
-                    {/* IZQUIERDA: REPRODUCTOR VERTICAL 9:16 + CONTROLES */}
                     <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "11px" }}>
                         <span style={{ fontWeight: 800, color: "#00F2FE" }}>Fragmento #{idx + 1}</span>
@@ -1161,7 +1152,6 @@ export default function Home() {
                       </a>
                     </div>
 
-                    {/* DERECHA: PANEL HUD VIRAL AI AUTOMÁTICO */}
                     <ViralHudPanel
                       analysis={analysis}
                       busy={liveViralBusy[seg.filename]}
@@ -1175,7 +1165,6 @@ export default function Home() {
           )}
         </section>
 
-        {/* CLIPS GENERADOS (CON EL MISMO DISEÑO 19:6) */}
         {clips.length > 0 && (
           <section style={{ marginBottom: "28px" }}>
             <div
@@ -1380,7 +1369,6 @@ export default function Home() {
           </section>
         )}
 
-        {/* CENTRO DE PUBLICACIONES */}
         <section
           style={{
             marginBottom: "28px",
@@ -1602,7 +1590,6 @@ export default function Home() {
           )}
         </section>
 
-        {/* HISTORIAL */}
         <section
           style={{
             padding: "18px",
