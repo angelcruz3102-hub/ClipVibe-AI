@@ -3,6 +3,9 @@ name: Build APK y Web
 on:
   push:
     branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
 permissions:
@@ -86,15 +89,15 @@ jobs:
         run: |
           npm install
           npm run build
+          test -d out && ls -la out
 
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5
 
       - name: Subir archivos estáticos
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: ./frontend/out
-          
 
       - name: Desplegar en GitHub Pages
         id: deployment
