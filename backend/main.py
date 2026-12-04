@@ -343,6 +343,7 @@ def get_ytdlp_base_options() -> dict:
     proxy_url = os.getenv("YOUTUBE_PROXY", "").strip()
     if proxy_url:
         opts["proxy"] = proxy_url
+        opts["nocheckcertificate"] = True
 
     if DENO_PATH and Path(DENO_PATH).is_file():
         opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
