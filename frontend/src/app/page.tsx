@@ -2,8 +2,7 @@
 
 import { useState, useRef, useEffect, useMemo, useCallback } from "react";
 
-const API = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
-
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "https://clipvibe-ai.onrender.com").replace(/\/+$/, "");
 type Clip = {
   id: number;
   title: string;
