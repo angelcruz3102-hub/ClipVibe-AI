@@ -310,40 +310,59 @@ def build_public_url(path: str, base_url: str = "") -> str:
 
 
 # ==========================================================
-# DESCARGA CON PROGRESO (clientes alternativos + cookies opcionales)
+# DESCARGA CON PROGRESO (cookies normalizadas + opciones yt-dlp)
 # ==========================================================
 
-def decode_cookies_to_netscape(cookies_b64: str) -> bytes:
-    raw_bytes = base64.b64decode(cookies_b64)
-    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+def normalize_cookies_to_netscape(raw_value: str) -> bytes:
+    """Convierte cookies desde Base64, JSON o Netscape al formato Netscape exigido por yt-dlp."""
+    cleaned = raw_value.strip().strip('"').strip("'")
+    if not cleaned:
+        return b""
 
-    if text.startswith("[") or text.startswith("{"):
-        parsed = json.loads(text)
+    # Decodificar Base64 si no viene en texto plano
+    if not cleaned.startswith(("#", ".", "[", "{")):
+        try:
+            padded = cleaned + "=" * (-len(cleaned) % 4)
+            cleaned = base64.b64decode(padded).decode("utf-8-sig", errors="replace").strip()
+        except Exception:
+            pass
+
+    # Convertir JSON (lista de cookies) a formato Netscape
+    if cleaned.startswith(("[", "{")):
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, str):
+            parsed = json.loads(parsed)
         if isinstance(parsed, dict) and "cookies" in parsed:
             parsed = parsed["cookies"]
-        if isinstance(parsed, list):
-            lines = ["# Netscape HTTP Cookie File"]
-            for c in parsed:
-                domain = str(c.get("domain") or "").strip()
-                name = str(c.get("name") or "").strip()
-                value = str(c.get("value") or "")
-                if not domain or not name:
-                    continue
-                subdomains = "TRUE" if domain.startswith(".") else "FALSE"
-                path = str(c.get("path") or "/")
-                secure = "TRUE" if c.get("secure") else "FALSE"
-                exp = int(float(c.get("expirationDate") or c.get("expiry") or 0))
-                lines.append(f"{domain}\t{subdomains}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
-            return ("\n".join(lines) + "\n").encode("utf-8")
+        if not isinstance(parsed, list):
+            raise ValueError("El JSON de cookies no contiene una lista válida.")
 
-    return raw_bytes
+        lines = ["# Netscape HTTP Cookie File"]
+        for c in parsed:
+            if not isinstance(c, dict):
+                continue
+            domain = str(c.get("domain") or "").strip()
+            name = str(c.get("name") or "").strip()
+            value = str(c.get("value") or "")
+            if not domain or not name:
+                continue
+            subdomains = "TRUE" if domain.startswith(".") else "FALSE"
+            path = str(c.get("path") or "/")
+            secure = "TRUE" if c.get("secure") else "FALSE"
+            exp = int(float(c.get("expirationDate") or c.get("expiry") or 0))
+            lines.append(f"{domain}\t{subdomains}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
+
+        return ("\n".join(lines) + "\n").encode("utf-8")
+
+    if not cleaned.startswith("# Netscape HTTP Cookie File"):
+        cleaned = "# Netscape HTTP Cookie File\n" + cleaned
+
+    return (cleaned + "\n").encode("utf-8")
 
 
 def get_ytdlp_base_options() -> dict:
-    print(f"Usando yt-dlp versión: {yt_dlp.version.__version__}")
-
-    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
-    has_cookies = bool(cookies_b64)
+    cookies_env = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+    has_cookies = bool(cookies_env)
     clients = ["web", "mweb", "tv"] if has_cookies else ["tv", "mweb", "web_safari"]
 
     opts = {
@@ -354,28 +373,13 @@ def get_ytdlp_base_options() -> dict:
         "quiet": False,
         "no_warnings": False,
         "noplaylist": True,
-        "geo_bypass": True,
-        "geo_bypass_country": "DO",
         "remote_components": ["ejs:github"],
-        "http_headers": {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-        },
         "extractor_args": {
             "youtube": {
                 "player_client": clients,
             }
         },
     }
-
-    proxy_url = os.getenv("YOUTUBE_PROXY", "").strip()
-    if proxy_url:
-        opts["proxy"] = proxy_url
-        opts["nocheckcertificate"] = True
 
     if DENO_PATH and Path(DENO_PATH).is_file():
         opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
@@ -385,10 +389,11 @@ def get_ytdlp_base_options() -> dict:
 
     if has_cookies:
         cookie_file = TEMP_DIR / "youtube_cookies.txt"
-        netscape_bytes = decode_cookies_to_netscape(cookies_b64)
+        netscape_bytes = normalize_cookies_to_netscape(cookies_env)
         cookie_file.write_bytes(netscape_bytes)
         opts["cookiefile"] = str(cookie_file)
-        print(f"Cookies Netscape listas: {len(netscape_bytes)} bytes")
+        first_line = netscape_bytes.splitlines()[0].decode("utf-8", errors="ignore") if netscape_bytes else ""
+        print(f"Cookies cargadas ({len(netscape_bytes)} bytes) | Encabezado: {first_line}")
 
     return opts
 
