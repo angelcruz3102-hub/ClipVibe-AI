@@ -8,6 +8,7 @@ import threading
 import traceback
 import json
 import base64
+import gc
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -45,7 +46,7 @@ load_local_env()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
-WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "base").strip()
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "tiny").strip()
 
 app = FastAPI(title="ClipVibe API", version="3.2.0")
 
@@ -269,7 +270,12 @@ def get_whisper():
     global WHISPER_MODEL
     if WHISPER_MODEL is None:
         print(f"Cargando modelo Faster-Whisper ({WHISPER_MODEL_SIZE})...")
-        WHISPER_MODEL = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+        WHISPER_MODEL = WhisperModel(
+            WHISPER_MODEL_SIZE,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=2,
+        )
         print("Whisper listo.")
     return WHISPER_MODEL
 
@@ -385,10 +391,10 @@ def download_video(url, video_id, progress_callback=None):
 
     options = get_ytdlp_base_options()
     options.update({
-        "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+        "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
         "outtmpl": output_template,
         "merge_output_format": "mp4",
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 1,
         "progress_hooks": [download_hook],
     })
 
@@ -949,6 +955,15 @@ def process_generation(job_id, data):
             error=str(error),
             updated_at=time.time(),
         )
+
+    finally:
+        # Liberar RAM: borrar el video crudo y forzar la recolección de basura
+        for temp_raw in TEMP_DIR.glob(f"raw_{video_id}.*"):
+            try:
+                temp_raw.unlink(missing_ok=True)
+            except OSError:
+                pass
+        gc.collect()
 
 
 # ==========================================================
