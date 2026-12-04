@@ -313,6 +313,32 @@ def build_public_url(path: str, base_url: str = "") -> str:
 # DESCARGA CON PROGRESO (clientes alternativos + cookies opcionales)
 # ==========================================================
 
+def decode_cookies_to_netscape(cookies_b64: str) -> bytes:
+    raw_bytes = base64.b64decode(cookies_b64)
+    text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+
+    if text.startswith("[") or text.startswith("{"):
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and "cookies" in parsed:
+            parsed = parsed["cookies"]
+        if isinstance(parsed, list):
+            lines = ["# Netscape HTTP Cookie File"]
+            for c in parsed:
+                domain = str(c.get("domain") or "").strip()
+                name = str(c.get("name") or "").strip()
+                value = str(c.get("value") or "")
+                if not domain or not name:
+                    continue
+                subdomains = "TRUE" if domain.startswith(".") else "FALSE"
+                path = str(c.get("path") or "/")
+                secure = "TRUE" if c.get("secure") else "FALSE"
+                exp = int(float(c.get("expirationDate") or c.get("expiry") or 0))
+                lines.append(f"{domain}\t{subdomains}\t{path}\t{secure}\t{exp}\t{name}\t{value}")
+            return ("\n".join(lines) + "\n").encode("utf-8")
+
+    return raw_bytes
+
+
 def get_ytdlp_base_options() -> dict:
     print(f"Usando yt-dlp versión: {yt_dlp.version.__version__}")
 
@@ -359,8 +385,10 @@ def get_ytdlp_base_options() -> dict:
 
     if has_cookies:
         cookie_file = TEMP_DIR / "youtube_cookies.txt"
-        cookie_file.write_bytes(base64.b64decode(cookies_b64))
+        netscape_bytes = decode_cookies_to_netscape(cookies_b64)
+        cookie_file.write_bytes(netscape_bytes)
         opts["cookiefile"] = str(cookie_file)
+        print(f"Cookies Netscape listas: {len(netscape_bytes)} bytes")
 
     return opts
 
