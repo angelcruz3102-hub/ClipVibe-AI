@@ -396,13 +396,16 @@ def get_ytdlp_base_options() -> dict:
 
     if has_cookies:
         cookie_file = TEMP_DIR / "youtube_cookies.txt"
-        if cookie_file.exists():
-            cookie_file.unlink(missing_ok=True)
+        cookie_file.unlink(missing_ok=True)
         netscape_bytes = normalize_cookies_to_netscape(cookies_env)
+        text_check = netscape_bytes.decode("utf-8", errors="ignore").lstrip()
+        if text_check.startswith(("[", "{")):
+            raise RuntimeError(
+                "Las cookies siguen en formato JSON; cambia Export Format a Netscape en la extensión."
+            )
         cookie_file.write_bytes(netscape_bytes)
         opts["cookiefile"] = str(cookie_file)
-        first_line = netscape_bytes.splitlines()[0].decode("utf-8", errors="ignore") if netscape_bytes else ""
-        print(f"[ClipVibe] Cookies Netscape listas ({len(netscape_bytes)} bytes) -> {first_line}")
+        print(f"[ClipVibe] Cookies Netscape verificadas ({len(netscape_bytes)} bytes)")
 
     return opts
 
