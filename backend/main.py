@@ -7,6 +7,7 @@ import time
 import threading
 import traceback
 import json
+import base64
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
@@ -303,8 +304,51 @@ def build_public_url(path: str, base_url: str = "") -> str:
 
 
 # ==========================================================
-# DESCARGA CON PROGRESO
+# DESCARGA CON PROGRESO (clientes alternativos + cookies opcionales)
 # ==========================================================
+
+def get_ytdlp_base_options() -> dict:
+    """
+    Opciones base compartidas por descarga y resolución de streams.
+    - Usa múltiples player_client de YouTube (android, web, tv) para evitar
+      el bloqueo 403 / "Sign in to confirm you're not a bot".
+    - Carga ejs:github para resolver el JS challenge cuando sea necesario.
+    - Si existe YOUTUBE_COOKIES_B64 en el entorno, escribe el archivo de
+      cookies en TEMP_DIR y lo registra en cookiefile.
+    """
+    opts = {
+        "retries": 10,
+        "fragment_retries": 10,
+        "file_access_retries": 5,
+        "socket_timeout": 30,
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "remote_components": ["ejs:github"],
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web", "tv"],
+            }
+        },
+    }
+
+    if DENO_PATH and Path(DENO_PATH).is_file():
+        opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
+
+    if shutil.which("ffmpeg"):
+        opts["ffmpeg_location"] = shutil.which("ffmpeg")
+
+    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+    if cookies_b64:
+        try:
+            cookie_file = TEMP_DIR / "youtube_cookies.txt"
+            cookie_file.write_bytes(base64.b64decode(cookies_b64))
+            opts["cookiefile"] = str(cookie_file)
+        except Exception as error:
+            print(f"No se pudo cargar YOUTUBE_COOKIES_B64: {error}")
+
+    return opts
+
 
 def download_video(url, video_id, progress_callback=None):
     output_template = str(TEMP_DIR / f"raw_{video_id}.%(ext)s")
@@ -330,26 +374,14 @@ def download_video(url, video_id, progress_callback=None):
         elif status == "finished":
             progress_callback(20)
 
-    options = {
+    options = get_ytdlp_base_options()
+    options.update({
         "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
         "outtmpl": output_template,
         "merge_output_format": "mp4",
-        "retries": 10,
-        "fragment_retries": 10,
-        "file_access_retries": 5,
-        "socket_timeout": 30,
         "concurrent_fragment_downloads": 4,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
         "progress_hooks": [download_hook],
-    }
-
-    if DENO_PATH and Path(DENO_PATH).is_file():
-        options["js_runtimes"] = {"deno": {"path": DENO_PATH}}
-
-    if shutil.which("ffmpeg"):
-        options["ffmpeg_location"] = shutil.which("ffmpeg")
+    })
 
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url.strip(), download=True)
@@ -370,6 +402,20 @@ def download_video(url, video_id, progress_callback=None):
     if progress_callback:
         progress_callback(20)
     return raw_video, duration
+
+
+def resolve_stream_url(youtube_url: str) -> str:
+    options = get_ytdlp_base_options()
+    options["format"] = "best[height<=720]/best"
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(youtube_url.strip(), download=False)
+        stream_url = info.get("url")
+        if not stream_url and info.get("requested_formats"):
+            stream_url = info["requested_formats"][0].get("url")
+        if not stream_url:
+            raise RuntimeError("No se pudo obtener el flujo de video del enlace.")
+        return stream_url
 
 
 # ==========================================================
@@ -899,26 +945,6 @@ def process_generation(job_id, data):
 # ==========================================================
 # CAPTURA DE DIRECTOS Y ANALISIS VIRAL AI
 # ==========================================================
-
-def resolve_stream_url(youtube_url: str) -> str:
-    options = {
-        "format": "best[height<=720]/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-    }
-    if DENO_PATH and Path(DENO_PATH).is_file():
-        options["js_runtimes"] = {"deno": {"path": DENO_PATH}}
-
-    with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(youtube_url.strip(), download=False)
-        stream_url = info.get("url")
-        if not stream_url and info.get("requested_formats"):
-            stream_url = info["requested_formats"][0].get("url")
-        if not stream_url:
-            raise RuntimeError("No se pudo obtener el flujo de video del enlace.")
-        return stream_url
-
 
 def run_live_capture_worker(job_id: str, youtube_url: str):
     job_dir = LIVE_DIR / job_id
