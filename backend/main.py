@@ -314,20 +314,27 @@ def build_public_url(path: str, base_url: str = "") -> str:
 # ==========================================================
 
 def normalize_cookies_to_netscape(raw_value: str) -> bytes:
-    """Convierte cookies desde Base64, JSON o Netscape al formato Netscape exigido por yt-dlp."""
     cleaned = raw_value.strip().strip('"').strip("'")
     if not cleaned:
         return b""
 
-    # Decodificar Base64 si no viene en texto plano
-    if not cleaned.startswith(("#", ".", "[", "{")):
+    # Solo decodifica Base64 si realmente es Base64 válido y no contiene tabulaciones ni espacios de Netscape/JSON
+    for _ in range(2):
+        if cleaned.startswith(("#", ".", "[", "{")) or "\t" in cleaned:
+            break
+        compact = "".join(cleaned.split())
+        if len(compact) % 4 != 0:
+            break
         try:
-            padded = cleaned + "=" * (-len(cleaned) % 4)
-            cleaned = base64.b64decode(padded).decode("utf-8-sig", errors="replace").strip()
+            decoded = base64.b64decode(compact, validate=True).decode("utf-8-sig", errors="strict").strip()
+            if decoded:
+                cleaned = decoded
+            else:
+                break
         except Exception:
-            pass
+            break
 
-    # Convertir JSON (lista de cookies) a formato Netscape
+    # Convierte formato JSON a Netscape
     if cleaned.startswith(("[", "{")):
         parsed = json.loads(cleaned)
         if isinstance(parsed, str):
@@ -389,11 +396,13 @@ def get_ytdlp_base_options() -> dict:
 
     if has_cookies:
         cookie_file = TEMP_DIR / "youtube_cookies.txt"
+        if cookie_file.exists():
+            cookie_file.unlink(missing_ok=True)
         netscape_bytes = normalize_cookies_to_netscape(cookies_env)
         cookie_file.write_bytes(netscape_bytes)
         opts["cookiefile"] = str(cookie_file)
         first_line = netscape_bytes.splitlines()[0].decode("utf-8", errors="ignore") if netscape_bytes else ""
-        print(f"Cookies cargadas ({len(netscape_bytes)} bytes) | Encabezado: {first_line}")
+        print(f"[ClipVibe] Cookies Netscape listas ({len(netscape_bytes)} bytes) -> {first_line}")
 
     return opts
 
