@@ -1411,6 +1411,8 @@ Responde EXCLUSIVAMENTE un objeto JSON válido con esta estructura exacta:
     return build_heuristic_viral_analysis(safe_job, safe_file, transcript_text, file_size)
 
 
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
