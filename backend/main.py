@@ -308,29 +308,41 @@ def build_public_url(path: str, base_url: str = "") -> str:
 # ==========================================================
 
 def get_ytdlp_base_options() -> dict:
-    """
-    Opciones base compartidas por descarga y resolución de streams.
-    - Usa múltiples player_client de YouTube (android, web, tv) para evitar
-      el bloqueo 403 / "Sign in to confirm you're not a bot".
-    - Carga ejs:github para resolver el JS challenge cuando sea necesario.
-    - Si existe YOUTUBE_COOKIES_B64 en el entorno, escribe el archivo de
-      cookies en TEMP_DIR y lo registra en cookiefile.
-    """
+    print(f"Usando yt-dlp versión: {yt_dlp.version.__version__}")
+
+    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+    has_cookies = bool(cookies_b64)
+    clients = ["web", "mweb", "tv"] if has_cookies else ["tv", "mweb", "web_safari"]
+
     opts = {
         "retries": 10,
         "fragment_retries": 10,
         "file_access_retries": 5,
         "socket_timeout": 30,
-        "quiet": True,
-        "no_warnings": True,
+        "quiet": False,
+        "no_warnings": False,
         "noplaylist": True,
+        "geo_bypass": True,
+        "geo_bypass_country": "DO",
         "remote_components": ["ejs:github"],
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        },
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web", "tv"],
+                "player_client": clients,
             }
         },
     }
+
+    proxy_url = os.getenv("YOUTUBE_PROXY", "").strip()
+    if proxy_url:
+        opts["proxy"] = proxy_url
 
     if DENO_PATH and Path(DENO_PATH).is_file():
         opts["js_runtimes"] = {"deno": {"path": DENO_PATH}}
@@ -338,14 +350,10 @@ def get_ytdlp_base_options() -> dict:
     if shutil.which("ffmpeg"):
         opts["ffmpeg_location"] = shutil.which("ffmpeg")
 
-    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
-    if cookies_b64:
-        try:
-            cookie_file = TEMP_DIR / "youtube_cookies.txt"
-            cookie_file.write_bytes(base64.b64decode(cookies_b64))
-            opts["cookiefile"] = str(cookie_file)
-        except Exception as error:
-            print(f"No se pudo cargar YOUTUBE_COOKIES_B64: {error}")
+    if has_cookies:
+        cookie_file = TEMP_DIR / "youtube_cookies.txt"
+        cookie_file.write_bytes(base64.b64decode(cookies_b64))
+        opts["cookiefile"] = str(cookie_file)
 
     return opts
 
