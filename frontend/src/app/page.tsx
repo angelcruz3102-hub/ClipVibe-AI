@@ -1,297 +1,558 @@
 "use client";
 
-import { useState, useRef, useEffect, useMemo, useCallback } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 
-const API = (process.env.NEXT_PUBLIC_API_URL || "https://clipvibe-ai.onrender.com").replace(/\/$/, "");
+/* ============================================================
+ * ClipVibe AI — Frontend principal (v1.5.0 — Cloud)
+ * - Rutas relativas al API_BASE (Railway) via NEXT_PUBLIC_API_URL
+ * - Sin proxy de Next.js (GitHub Pages + Capacitor)
+ * - Login con token Bearer HMAC
+ * - URLs firmadas con expiración para video/SRT/directos
+ * - Cola limitada de análisis viral (máx 2 concurrentes)
+ * - HUD viral con barras LED segmentadas
+ * ============================================================ */
+
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+
+/** Antepone API_BASE a cualquier path relativo. Idempotente para URLs absolutas. */
+function resolveApiUrl(path: string): string {
+  if (!path) return path;
+  if (/^https?:\/\//i.test(path) || path.startsWith("data:") || path.startsWith("blob:")) {
+    return path;
+  }
+  const clean = path.startsWith("/") ? path : `/${path}`;
+  return API_BASE ? `${API_BASE}${clean}` : clean;
+}
+
+const TOKEN_KEY = "clipvibe_session_token";
+
+function getStoredToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(TOKEN_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function setStoredToken(token: string) {
+  try {
+    if (token) window.localStorage.setItem(TOKEN_KEY, token);
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+class AuthError extends Error {
+  constructor() {
+    super("auth-required");
+  }
+}
+
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers || {});
+  const token = getStoredToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  if (!headers.has("Content-Type") && init.body && typeof init.body === "string") {
+    headers.set("Content-Type", "application/json");
+  }
+  const res = await fetch(resolveApiUrl(path), {
+    ...init,
+    headers,
+    cache: "no-store",
+    mode: "cors",
+  });
+  if (res.status === 401) throw new AuthError();
+  return res;
+}
+
+async function apiJson<T = any>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await apiFetch(path, init);
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try {
+      const j = await res.json();
+      detail = j.detail || JSON.stringify(j);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(`HTTP ${res.status}: ${detail}`);
+  }
+  return (await res.json()) as T;
+}
+
+/* ============================================================
+ * Cola limitada de análisis viral (máx 2 concurrentes)
+ * ============================================================ */
+const analysisQueue: {
+  active: number;
+  max: number;
+  waiting: Array<() => void>;
+} = { active: 0, max: 2, waiting: [] };
+
+async function runWithQueue<T>(task: () => Promise<T>): Promise<T> {
+  if (analysisQueue.active >= analysisQueue.max) {
+    await new Promise<void>((resolve) => analysisQueue.waiting.push(resolve));
+  }
+  analysisQueue.active += 1;
+  try {
+    return await task();
+  } finally {
+    analysisQueue.active -= 1;
+    const next = analysisQueue.waiting.shift();
+    if (next) next();
+  }
+}
+
+/* ============================================================
+ * Tipos
+ * ============================================================ */
+type Subtitle = { start: number; end: number; word: string };
 
 type Clip = {
-  id: number;
+  filename: string;
   title: string;
-  startSeconds: number;
-  endSeconds: number;
-  start: string;
-  end: string;
-  duration: number;
-  text: string;
+  hook: string;
   reason: string;
-  score: number;
-  download_url: string;
-  subtitle_url: string;
-  ai_provider: string;
-  subtitle_style?: string;
-  subtitle_position?: string;
-  subtitle_color?: string;
-  subtitle_size?: string;
-  subtitle_background?: boolean;
-  subtitle_background_color?: string;
+  category: string;
+  start: number;
+  end: number;
+  duration: number;
+  srt_filename: string;
+  download_url?: string;
+  srt_url?: string;
+  subtitles: Subtitle[];
 };
 
 type LiveSegment = {
   filename: string;
+  title?: string;
+  text?: string;
   size: number;
-  url: string;
-  original_url?: string;
-  subtitle_url?: string | null;
-  subtitle_status?: string;
+  duration: number;
+  url?: string;
+  download_url?: string;
+  created_at: string;
 };
 
-type ViralPlatformKey =
-  | "tiktok"
-  | "instagram_reels"
-  | "youtube_shorts"
-  | "facebook_reels";
+type Job = {
+  id: string;
+  type: "clip" | "live";
+  status: string;
+  queue_position?: number;
+  progress: number;
+  message: string;
+  error?: string | null;
+  url?: string;
+  category?: string;
+  clips?: Clip[];
+  engine?: string;
+  language?: string;
+  source_duration?: number;
+  source_deleted?: boolean;
+  transcribe_engine?: string;
+  created_at?: string;
+  updated_at?: string;
+  segment_seconds?: number;
+  segments?: LiveSegment[];
+};
 
-type ViralPlatformResult = {
+type PlatformAnalysis = {
   score: number;
+  hook: string;
   reason: string;
-  hook?: string;
-  suggested_title?: string;
-  suggested_caption?: string;
-  improvements?: string[];
+  hashtags: string[];
 };
 
-type ViralAnalysis = {
-  job_id: string;
-  filename: string;
-  summary?: string;
-  platforms: Record<ViralPlatformKey, ViralPlatformResult>;
+type Analysis = {
+  engine: string;
+  overall_score: number;
+  hook_strength: number;
+  retention: number;
+  pacing: {
+    words_per_second: number;
+    label: string;
+    score: number;
+    avg_pause: number;
+    max_pause: number;
+    variation: number;
+  };
+  platforms: {
+    tiktok: PlatformAnalysis;
+    instagram: PlatformAnalysis;
+    youtube: PlatformAnalysis;
+    facebook: PlatformAnalysis;
+  };
+  duration: number;
+  words: number;
+  language: string | null;
+  error?: string;
 };
+
+type AnalysisState =
+  | { status: "loading" }
+  | { status: "done"; data: Analysis }
+  | { status: "error"; message: string };
 
 type AIStatus = {
-  gemini: { configured: boolean; role: string };
-  groq: { configured: boolean; role: string };
-  selection_order: string[];
+  gemini: boolean;
+  gemini_model?: string;
+  groq: boolean;
+  groq_whisper_model?: string;
+  local: boolean;
+  whisper_model: string;
+  whisper_device: string;
+  ffmpeg: boolean;
+  "yt-dlp": boolean;
+  deno: boolean;
+  cookies: boolean;
+  cookies_b64?: boolean;
+  proxy?: boolean;
+  nvenc: boolean;
+  live_adaptive?: boolean;
+  signed_urls?: boolean;
+  auth_required?: boolean;
+};
+
+type AuthStatus = {
+  auth_required: boolean;
+  signed_urls: boolean;
+  signed_url_ttl_minutes: number;
+};
+
+type Account = {
+  id: string;
+  platform: "tiktok" | "facebook";
+  name: string;
+  handle: string;
+  created_at: string;
 };
 
 type HistoryItem = {
-  job_id: string;
-  url: string;
-  category: string;
-  created_at: number;
-  finished_at: number;
+  id: string;
+  type: "clip" | "live";
   status: string;
-  clips: any[];
+  url?: string;
+  message?: string;
+  error?: string | null;
+  progress?: number;
+  created_at?: string;
+  updated_at?: string;
+  clips_count?: number;
 };
 
-const PLATFORM_META: {
-  key: ViralPlatformKey;
-  label: string;
-  accent: string;
-  glow: string;
-}[] = [
-  { key: "tiktok", label: "TikTok", accent: "#00F2FE", glow: "rgba(0,242,254,0.35)" },
-  { key: "instagram_reels", label: "Instagram Reels", accent: "#FF2A5F", glow: "rgba(255,42,95,0.35)" },
-  { key: "youtube_shorts", label: "YouTube Shorts", accent: "#FF3B30", glow: "rgba(255,59,48,0.35)" },
-  { key: "facebook_reels", label: "Facebook Reels", accent: "#3B82F6", glow: "rgba(59,130,246,0.35)" },
-];
-
-const AVAILABLE_HASHTAGS = [
-  "#humor",
-  "#instagram",
-  "#mundo",
-  "#alofoke",
-  "#viral",
-  "#paratiiiiiiii",
-  "#LaCasaDeAlofoke3",
-  "#FYP",
-  "#ParaTi",
-  "#Tendencia",
-];
-
-function getViralTier(score: number): { label: string; color: string } {
-  if (score >= 88) return { label: "VIRAL TOP", color: "#00F2FE" };
-  if (score >= 78) return { label: "ALTO ALCANCE", color: "#38BDF8" };
-  if (score >= 68) return { label: "BUEN RITMO", color: "#A78BFA" };
-  return { label: "MODERADO", color: "#94A3B8" };
+/* ============================================================
+ * Utilidades UI
+ * ============================================================ */
+function classNames(...xs: Array<string | false | null | undefined>): string {
+  return xs.filter(Boolean).join(" ");
 }
 
-function buildFallbackAnalysis(id: string, seedText: string, baseScore = 84): ViralAnalysis {
-  const hash = (id + seedText).split("").reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const tk = Math.min(98, Math.max(70, baseScore + (hash % 7)));
-  const ig = Math.min(96, Math.max(68, tk - 3 + (hash % 4)));
-  const yt = Math.min(95, Math.max(66, tk - 5 + (hash % 5)));
-  const fb = Math.min(93, Math.max(64, tk - 7 + (hash % 6)));
+function fmtBytes(n: number): string {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${u[i]}`;
+}
+
+function fmtDuration(sec: number): string {
+  if (!sec || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s.toString().padStart(2, "0")}`;
+}
+
+function scoreColor(score: number): string {
+  if (score >= 70) return "on-high";
+  if (score >= 40) return "on-mid";
+  return "on-low";
+}
+
+function buildSocialCaptions(titleOrText: string, analysis?: Analysis) {
+  const clean = (titleOrText || "Momento destacado").replace(/\s+/g, " ").trim();
+  const short = clean.length > 105 ? clean.slice(0, 102) + "..." : clean;
+  const tkTags =
+    analysis?.platforms?.tiktok?.hashtags?.join(" ") || "#viral #parati #fyp";
+  const igTags =
+    analysis?.platforms?.instagram?.hashtags?.join(" ") ||
+    "#reels #instagramreels #viral";
+  const fbTags =
+    analysis?.platforms?.facebook?.hashtags?.join(" ") ||
+    "#reels #facebookreels #viral";
   return {
-    job_id: "preview",
-    filename: id,
-    summary: "Previsualización automática de retención y ritmo por plataforma.",
-    platforms: {
-      tiktok: { score: tk, reason: "Gancho rápido para feed Para Ti." },
-      instagram_reels: { score: ig, reason: "Formato vertical 9:16 óptimo para compartir." },
-      youtube_shorts: { score: yt, reason: "Retención estable ideal para bucle." },
-      facebook_reels: { score: fb, reason: "Alto potencial de comentarios en comunidad." },
-    },
+    tiktok: `🔥 ${short}\n\n¿Qué opinas? 👇💬\n${tkTags}`,
+    instagram: `✨ ${short}\n\nGuarda y comparte 📲🔥\n${igTags}`,
+    facebook: `👀 ${short}\n\nComenta abajo 👇\n${fbTags}`,
   };
 }
 
-function ViralHudPanel({
-  analysis,
+/* ============================================================
+ * Login
+ * ============================================================ */
+function LoginScreen({
+  onLogin,
+  error,
   busy,
-  onRefresh,
-  liveSubtitle,
 }: {
-  analysis: ViralAnalysis;
-  busy?: boolean;
-  onRefresh?: () => void;
-  liveSubtitle?: string;
+  onLogin: (pwd: string) => void;
+  error: string | null;
+  busy: boolean;
 }) {
-  const scores = PLATFORM_META.map((p) => Number(analysis.platforms?.[p.key]?.score || 75));
-  const avgScore = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
-  const globalTier = getViralTier(avgScore);
-
+  const [pwd, setPwd] = useState("");
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        justifyContent: "space-between",
-        gap: "8px",
-        padding: "10px 12px",
-        borderRadius: "12px",
-        background: "linear-gradient(145deg, rgba(13,18,32,0.96), rgba(9,12,22,0.98))",
-        border: "1px solid rgba(0,242,254,0.22)",
-        boxShadow: "inset 0 0 22px rgba(0,242,254,0.05)",
-        height: "100%",
-        boxSizing: "border-box",
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-          <span
-            style={{
-              fontSize: "10px",
-              fontWeight: 800,
-              letterSpacing: "0.06em",
-              padding: "2px 7px",
-              borderRadius: "999px",
-              background: "rgba(0,242,254,0.12)",
-              border: "1px solid rgba(0,242,254,0.35)",
-              color: "#00F2FE",
-            }}
-          >
-            {busy ? "ANALIZANDO..." : "VIRAL AI · LIVE PREVIEW"}
-          </span>
-          <span
-            style={{
-              fontSize: "10px",
-              fontWeight: 700,
-              padding: "2px 7px",
-              borderRadius: "999px",
-              background: "rgba(255,42,95,0.14)",
-              border: "1px solid rgba(255,42,95,0.35)",
-              color: "#FF6B8B",
-            }}
-          >
-            {avgScore}/100 · {globalTier.label}
-          </span>
-        </div>
+    <div className="min-h-screen flex items-center justify-center p-6">
+      <div className="neon-card p-8 w-full max-w-sm">
+        <h1 className="text-2xl font-bold mb-2">
+          ClipVibe <span style={{ color: "var(--accent)" }}>AI</span>
+        </h1>
+        <p className="text-sm opacity-70 mb-6">
+          Acceso protegido. Introduce la contraseña del servidor.
+        </p>
+        <input
+          type="password"
+          className="neon-input mb-3"
+          placeholder="Contraseña"
+          value={pwd}
+          onChange={(e) => setPwd(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && onLogin(pwd)}
+          autoFocus
+        />
+        {error && (
+          <p className="text-sm mb-3" style={{ color: "var(--danger)" }}>
+            {error}
+          </p>
+        )}
+        <button
+          className="neon-btn w-full"
+          onClick={() => onLogin(pwd)}
+          disabled={busy || !pwd.trim()}
+        >
+          {busy ? "Verificando…" : "Entrar"}
+        </button>
+      </div>
+    </div>
+  );
+}
 
-        {onRefresh && (
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={busy}
-            title="Recalcular análisis"
+/* ============================================================
+ * StatusBar
+ * ============================================================ */
+function StatusBar({ status }: { status: AIStatus | null }) {
+  if (!status) {
+    return (
+      <div className="neon-card p-3 flex flex-wrap gap-2">
+        <span className="chip skeleton" style={{ width: 90, height: 24 }} />
+        <span className="chip skeleton" style={{ width: 80, height: 24 }} />
+        <span className="chip skeleton" style={{ width: 100, height: 24 }} />
+      </div>
+    );
+  }
+  const items: Array<{ label: string; ok: boolean }> = [
+    { label: "Gemini", ok: status.gemini },
+    { label: "Groq", ok: status.groq },
+    { label: "Local", ok: status.local },
+    { label: "FFmpeg", ok: status.ffmpeg },
+    { label: "yt-dlp", ok: status["yt-dlp"] },
+    { label: "Deno", ok: status.deno },
+    { label: "Whisper", ok: true },
+    { label: `NVENC ${status.nvenc ? "ON" : "OFF"}`, ok: status.nvenc },
+    { label: "Cookies", ok: status.cookies || !!status.cookies_b64 },
+    { label: "Proxy", ok: !!status.proxy },
+  ];
+  return (
+    <div className="neon-card p-3 flex flex-wrap gap-2 items-center">
+      {items.map((it) => (
+        <span
+          key={it.label}
+          className={classNames("chip", it.ok ? "chip-ok" : "chip-warn")}
+          title={it.ok ? "Disponible" : "No disponible / no configurado"}
+        >
+          <span
+            className="pulse-glow inline-block rounded-full"
             style={{
-              background: "rgba(255,255,255,0.06)",
-              border: "1px solid rgba(255,255,255,0.14)",
-              color: "#CBD5E1",
-              borderRadius: "6px",
-              padding: "2px 7px",
-              fontSize: "11px",
-              cursor: busy ? "wait" : "pointer",
+              width: 8,
+              height: 8,
+              background: it.ok ? "#22c55e" : "#fbbf24",
             }}
+          />
+          {it.label}
+        </span>
+      ))}
+      <span className="chip ml-auto" title="Modelo Whisper">
+        Whisper: {status.groq_whisper_model || status.whisper_model} / {status.whisper_device}
+      </span>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Barra de progreso
+ * ============================================================ */
+function ProgressPanel({ job }: { job: Job | null }) {
+  if (!job) return null;
+  const pct = Math.max(0, Math.min(100, job.progress || 0));
+  const running = [
+    "pending", "queued", "downloading", "transcribing",
+    "analyzing", "rendering", "starting",
+  ].includes(job.status);
+  const failed = job.status === "error";
+  return (
+    <div className={classNames("neon-card p-4", failed && "neon-card-danger")}>
+      <div className="flex justify-between text-sm mb-2">
+        <span className="opacity-80">
+          {job.message || job.status} {job.engine ? `· ${job.engine}` : ""}
+          {job.status === "queued" && job.queue_position
+            ? ` · Cola #${job.queue_position}` : ""}
+          {job.transcribe_engine ? ` · ${job.transcribe_engine}` : ""}
+        </span>
+        <span className="font-mono">{pct}%</span>
+      </div>
+      <div className="h-3 rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.06)" }}>
+        <div
+          className="h-full transition-all duration-300"
+          style={{
+            width: `${pct}%`,
+            background: failed
+              ? "linear-gradient(90deg,#ff2a5f,#b91c3a)"
+              : "linear-gradient(90deg,#00f2fe,#3b82f6)",
+          }}
+        />
+      </div>
+      {failed && job.error && (
+        <p className="text-xs mt-2" style={{ color: "var(--danger)" }}>
+          {job.error}
+        </p>
+      )}
+      {running && (
+        <p className="text-[11px] opacity-60 mt-2">
+          Estado: {job.status}. Esto puede tardar varios minutos.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ * HUD Viral
+ * ============================================================ */
+function LedRow({ score }: { score: number }) {
+  const total = 10;
+  const on = Math.max(0, Math.min(total, Math.round((score / 100) * total)));
+  const cls = scoreColor(score);
+  return (
+    <div className="led-row">
+      {Array.from({ length: total }).map((_, i) => (
+        <div key={i} className={classNames("led-seg", i < on && cls)} />
+      ))}
+      <span className="text-xs font-mono ml-2 w-10 text-right">
+        {Math.round(score)}
+      </span>
+    </div>
+  );
+}
+
+function ViralHUD({
+  state,
+  onRecalc,
+}: {
+  state: AnalysisState | undefined;
+  onRecalc: () => void;
+}) {
+  if (!state || state.status === "loading") {
+    return (
+      <div className="neon-card p-4">
+        <div className="flex justify-between items-center mb-2">
+          <div className="skeleton" style={{ width: 100, height: 18 }} />
+          <div className="skeleton" style={{ width: 40, height: 18 }} />
+        </div>
+        <div className="skeleton mb-2" style={{ height: 12 }} />
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="skeleton mb-2" style={{ height: 16 }} />
+        ))}
+        <p className="text-[11px] opacity-60 mt-1">Analizando potencial viral…</p>
+      </div>
+    );
+  }
+  if (state.status === "error") {
+    return (
+      <div className="neon-card neon-card-danger p-4">
+        <div className="flex justify-between items-center mb-1">
+          <span className="text-sm font-semibold">Viral AI</span>
+          <button
+            className="neon-btn"
+            style={{ minHeight: 32, padding: "0 10px", fontSize: 12 }}
+            onClick={onRecalc}
+            title="Recalcular"
           >
             ↻
           </button>
-        )}
+        </div>
+        <p className="text-xs" style={{ color: "var(--danger)" }}>
+          {state.message}
+        </p>
       </div>
-
-      <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", fontSize: "10px", color: "#94A3B8" }}>
-        <span style={{ padding: "2px 6px", borderRadius: "5px", background: "rgba(255,255,255,0.04)" }}>
-          Gancho 3s: <strong style={{ color: "#E2E8F0" }}>{Math.min(99, avgScore + 3)}%</strong>
-        </span>
-        <span style={{ padding: "2px 6px", borderRadius: "5px", background: "rgba(255,255,255,0.04)" }}>
-          Retención: <strong style={{ color: "#00F2FE" }}>{Math.max(65, avgScore - 2)}%</strong>
-        </span>
-        {liveSubtitle && (
-          <span
-            style={{
-              padding: "2px 6px",
-              borderRadius: "5px",
-              background: "rgba(59,130,246,0.12)",
-              color: "#93C5FD",
-              maxWidth: "220px",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            “{liveSubtitle}”
-          </span>
-        )}
+    );
+  }
+  const a = state.data;
+  const platforms: Array<{ key: keyof Analysis["platforms"]; label: string }> = [
+    { key: "tiktok", label: "TikTok" },
+    { key: "instagram", label: "IG Reels" },
+    { key: "youtube", label: "YT Shorts" },
+    { key: "facebook", label: "FB Reels" },
+  ];
+  return (
+    <div className="neon-card p-4">
+      <div className="flex justify-between items-start mb-2">
+        <div>
+          <div className="text-[11px] uppercase tracking-wider opacity-60">
+            Viral Score
+          </div>
+          <div className="text-3xl font-extrabold" style={{ color: "var(--accent)", lineHeight: 1 }}>
+            {Math.round(a.overall_score)}
+          </div>
+          <div className="text-[10px] opacity-50 mt-1">motor: {a.engine}</div>
+        </div>
+        <button
+          className="neon-btn"
+          style={{ minHeight: 32, padding: "0 10px", fontSize: 12 }}
+          onClick={onRecalc}
+          title="Recalcular"
+        >
+          ↻
+        </button>
       </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
-        {PLATFORM_META.map((plat) => {
-          const item = analysis.platforms?.[plat.key] || { score: 75, reason: "" };
-          const score = Math.max(1, Math.min(99, Math.round(Number(item.score) || 75)));
-          const tier = getViralTier(score);
-          const activeBlocks = Math.max(1, Math.round(score / 10));
-
+      <div className="flex flex-wrap gap-1 mb-3">
+        <span className="chip">Gancho {Math.round(a.hook_strength)}</span>
+        <span className="chip">Retención {Math.round(a.retention)}</span>
+        <span className="chip">Ritmo: {a.pacing.label}</span>
+        <span className="chip">{a.pacing.words_per_second.toFixed(1)} pal/s</span>
+      </div>
+      <div className="space-y-2">
+        {platforms.map((p) => {
+          const pa = a.platforms[p.key];
           return (
-            <div
-              key={plat.key}
-              style={{
-                display: "grid",
-                gridTemplateColumns: "112px 1fr 38px 86px",
-                alignItems: "center",
-                gap: "8px",
-                padding: "5px 8px",
-                borderRadius: "8px",
-                background: "rgba(255,255,255,0.03)",
-                border: "1px solid rgba(255,255,255,0.06)",
-              }}
-            >
-              <span style={{ fontSize: "11px", fontWeight: 700, color: "#F1F5F9" }}>
-                {plat.label}
-              </span>
-
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(10, 1fr)", gap: "3px" }}>
-                {Array.from({ length: 10 }).map((_, idx) => {
-                  const lit = idx < activeBlocks;
-                  return (
-                    <span
-                      key={idx}
-                      style={{
-                        height: "7px",
-                        borderRadius: "2px",
-                        backgroundColor: lit ? plat.accent : "rgba(255,255,255,0.08)",
-                        boxShadow: lit ? `0 0 6px ${plat.glow}` : "none",
-                      }}
-                    />
-                  );
-                })}
+            <div key={p.key}>
+              <div className="flex justify-between text-[11px] opacity-70 mb-1">
+                <span>{p.label}</span>
+                <span className="font-mono">{Math.round(pa.score)}</span>
               </div>
-
-              <span style={{ fontSize: "12px", fontWeight: 800, color: plat.accent, textAlign: "right" }}>
-                {score}%
-              </span>
-
-              <span
-                style={{
-                  fontSize: "9px",
-                  fontWeight: 800,
-                  textAlign: "center",
-                  padding: "2px 5px",
-                  borderRadius: "5px",
-                  color: tier.color,
-                  background: "rgba(255,255,255,0.05)",
-                  border: `1px solid ${tier.color}44`,
-                }}
-              >
-                {tier.label}
-              </span>
+              <LedRow score={pa.score} />
+              {pa.reason && (
+                <div className="text-[10px] opacity-60 mt-0.5 truncate" title={pa.reason}>
+                  {pa.reason}
+                </div>
+              )}
             </div>
           );
         })}
@@ -300,1374 +561,1127 @@ function ViralHudPanel({
   );
 }
 
-export default function Home() {
-  const [url, setUrl] = useState("");
-  const [category, setCategory] = useState("automatic");
-  const [loading, setLoading] = useState(false);
-  const [clips, setClips] = useState<Clip[]>([]);
-  const [error, setError] = useState("");
-  const [progress, setProgress] = useState("");
-  const [progressPercent, setProgressPercent] = useState(0);
-  const [completedClips, setCompletedClips] = useState(0);
-  const [totalClips, setTotalClips] = useState(10);
+/* ============================================================
+ * ClipCard
+ * ============================================================ */
+function ClipCard({
+  jobId,
+  clip,
+  analysisState,
+  onAnalysis,
+  selected,
+  onToggleSelect,
+}: {
+  jobId: string;
+  clip: Clip;
+  analysisState: AnalysisState | undefined;
+  onAnalysis: (filename: string, state: AnalysisState) => void;
+  selected: boolean;
+  onToggleSelect: () => void;
+}) {
+  const [subtitles, setSubtitles] = useState<Subtitle[]>(clip.subtitles || []);
+  const [rendering, setRendering] = useState(false);
+  const [renderErr, setRenderErr] = useState<string | null>(null);
+  const [showEditor, setShowEditor] = useState(false);
+  const [style, setStyle] = useState("hormozi");
+  const [position, setPosition] = useState("bottom");
+  const [size, setSize] = useState(72);
+  const [videoKey, setVideoKey] = useState(0);
+  const [localClip, setLocalClip] = useState<Clip>(clip);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [durationFilter, setDurationFilter] = useState("all");
-  const [sortBy, setSortBy] = useState("score_desc");
-
-  const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(true);
-  const [selectedHistory, setSelectedHistory] = useState<string | null>(null);
-
-  const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
-  const [backendOffline, setBackendOffline] = useState(false);
-
-  const [liveJobId, setLiveJobId] = useState<string | null>(null);
-  const [liveStatus, setLiveStatus] = useState("");
-  const [liveMessage, setLiveMessage] = useState("");
-  const [liveSegments, setLiveSegments] = useState(0);
-  const [liveSegmentItems, setLiveSegmentItems] = useState<LiveSegment[]>([]);
-  const [selectedSegments, setSelectedSegments] = useState<string[]>([]);
-  const [liveBusy, setLiveBusy] = useState(false);
-
-  const [liveViralResults, setLiveViralResults] = useState<Record<string, ViralAnalysis>>({});
-  const [liveViralBusy, setLiveViralBusy] = useState<Record<string, boolean>>({});
-  const [segmentCaptions, setSegmentCaptions] = useState<Record<string, string>>({});
-  const autoAnalyzedRef = useRef<Set<string>>(new Set());
-
-  const [publishToTikTok, setPublishToTikTok] = useState(false);
-  const [publishToFacebook, setPublishToFacebook] = useState(false);
-  const [tiktokCaption, setTiktokCaption] = useState("");
-  const [facebookCaption, setFacebookCaption] = useState("");
-  const [showPublishPreview, setShowPublishPreview] = useState(false);
-  const [publishError, setPublishError] = useState("");
-  const [selectedHashtags, setSelectedHashtags] = useState<string[]>([]);
-  const [tiktokAccounts, setTiktokAccounts] = useState<string[]>([]);
-  const [selectedTikTokAccounts, setSelectedTikTokAccounts] = useState<string[]>([]);
-  const [newTikTokAccount, setNewTikTokAccount] = useState("");
-
-  const [editingClipId, setEditingClipId] = useState<number | null>(null);
-  const [savingSubtitle, setSavingSubtitle] = useState(false);
-  const [subtitleEditForm, setSubtitleEditForm] = useState({
-    subtitle_style: "hormozi",
-    subtitle_position: "bottom",
-    subtitle_color: "#FFFFFF",
-    subtitle_size: "medium",
-    subtitle_background: true,
-    subtitle_background_color: "#000000",
-  });
-
-  const [config, setConfig] = useState({
-    template: "hormozi",
-    subtitlePosition: "bottom",
-    subtitleColor: "#FFFFFF",
-    subtitleSize: "medium",
-    subtitleBackground: true,
-    subtitleBackgroundColor: "#000000",
-    subtitlePreset: "marker-sweep",
-  });
-
-  const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
-
-  useEffect(() => {
-    const saved = localStorage.getItem("clipvibe_tiktok_accounts");
-    if (saved) {
+  const doAnalyze = useCallback(
+    async (force: boolean) => {
+      onAnalysis(clip.filename, { status: "loading" });
       try {
-        setTiktokAccounts(JSON.parse(saved));
-      } catch {
-        localStorage.removeItem("clipvibe_tiktok_accounts");
-      }
-    }
-  }, []);
-
-  const formatTime = (seconds: number) => {
-    const total = Math.max(0, Math.floor(seconds));
-    const mins = Math.floor(total / 60);
-    const secs = total % 60;
-    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  };
-
-  const formatDate = (timestamp: number) => {
-    if (!timestamp) return "Fecha no disponible";
-    return new Date(timestamp * 1000).toLocaleString("es-DO", {
-      dateStyle: "medium",
-      timeStyle: "short",
-    });
-  };
-
-  const normalizeSingleClip = (clip: any, index: number): Clip => {
-    const startSec = Number(clip.start || 0);
-    const endSec = Number(clip.end || startSec + Number(clip.duration || 30));
-    const rawScore = Number(clip.category_score ?? clip.score ?? 90);
-    const cleanScore = Number.isFinite(rawScore) ? Math.max(1, Math.min(99, Math.round(rawScore))) : 90;
-    const reasonText = String(clip.reason || "").trim();
-
-    return {
-      id: clip.number ?? index + 1,
-      title: reasonText ? reasonText.slice(0, 56) : `Momento Viral #${clip.number ?? index + 1}`,
-      startSeconds: startSec,
-      endSeconds: endSec,
-      start: formatTime(startSec),
-      end: formatTime(endSec),
-      duration: Number(clip.duration || Math.max(0, endSec - startSec)),
-      text: clip.text || "",
-      reason: reasonText,
-      score: cleanScore,
-      download_url: clip.download_url || "",
-      subtitle_url: clip.subtitle_url || "",
-      ai_provider: clip.ai_provider || clip.moment_type || "AI-Detected",
-      subtitle_style: clip.subtitle_style || "hormozi",
-      subtitle_position: clip.subtitle_position || "bottom",
-      subtitle_color: clip.subtitle_color || "#FFFFFF",
-      subtitle_size: clip.subtitle_size || "medium",
-      subtitle_background: typeof clip.subtitle_background === "boolean" ? clip.subtitle_background : true,
-      subtitle_background_color: clip.subtitle_background_color || "#000000",
-    };
-  };
-
-  const loadHistory = async () => {
-    try {
-      const response = await fetch(`${API}/api/history`, { cache: "no-store" });
-      if (!response.ok) throw new Error();
-      const data = await response.json();
-      setHistory(Array.isArray(data) ? data : []);
-      setBackendOffline(false);
-    } catch {
-      setBackendOffline(true);
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-
-  const loadAIStatus = async () => {
-    try {
-      const response = await fetch(`${API}/api/ai-status`, { cache: "no-store" });
-      if (!response.ok) throw new Error();
-      const data = await response.json();
-      setAiStatus(data);
-      setBackendOffline(false);
-    } catch {
-      setBackendOffline(true);
-    }
-  };
-
-  useEffect(() => {
-    loadHistory();
-    loadAIStatus();
-  }, []);
-
-  const analyzeLiveSegment = useCallback(
-    async (filename: string) => {
-      if (!liveJobId) return;
-      setLiveViralBusy((prev) => ({ ...prev, [filename]: true }));
-
-      try {
-        const response = await fetch(
-          `${API}/api/live/analyze/${encodeURIComponent(liveJobId)}/${encodeURIComponent(filename)}`,
-          { method: "POST", cache: "no-store" }
+        const res = await runWithQueue(() =>
+          force
+            ? apiJson<Analysis>(
+                `/api/analyze/${jobId}/${encodeURIComponent(clip.filename)}`,
+                { method: "POST", body: JSON.stringify({ force: true }) }
+              )
+            : apiJson<Analysis>(
+                `/api/analyze/${jobId}/${encodeURIComponent(clip.filename)}`
+              )
         );
-        const text = await response.text();
-        const data = text ? JSON.parse(text) : {};
-        if (response.ok && data.platforms) {
-          setLiveViralResults((prev) => ({ ...prev, [filename]: data as ViralAnalysis }));
-        } else {
-          setLiveViralResults((prev) => ({
-            ...prev,
-            [filename]: buildFallbackAnalysis(filename, segmentCaptions[filename] || ""),
-          }));
-        }
-      } catch {
-        setLiveViralResults((prev) => ({
-          ...prev,
-          [filename]: buildFallbackAnalysis(filename, segmentCaptions[filename] || ""),
-        }));
-      } finally {
-        setLiveViralBusy((prev) => ({ ...prev, [filename]: false }));
+        onAnalysis(clip.filename, { status: "done", data: res });
+      } catch (e: any) {
+        if (e instanceof AuthError) throw e;
+        onAnalysis(clip.filename, {
+          status: "error",
+          message: e?.message || "No se pudo analizar",
+        });
       }
     },
-    [liveJobId, segmentCaptions]
+    [clip.filename, jobId, onAnalysis]
   );
 
   useEffect(() => {
-    if (!liveJobId || liveSegmentItems.length === 0) return;
-    liveSegmentItems.forEach((seg) => {
-      const key = `${liveJobId}:${seg.filename}`;
-      if (!autoAnalyzedRef.current.has(key)) {
-        autoAnalyzedRef.current.add(key);
-        analyzeLiveSegment(seg.filename);
-      }
-    });
-  }, [liveJobId, liveSegmentItems, analyzeLiveSegment]);
-
-  useEffect(() => {
-    if (!liveJobId) return;
-    let active = true;
-
-    const checkLiveStatus = async () => {
-      try {
-        const response = await fetch(`${API}/api/live/status/${liveJobId}`, { cache: "no-store" });
-        const data = await response.json();
-        if (!response.ok || !active) return;
-
-        setLiveStatus(data.status || "");
-        setLiveMessage(data.message || "");
-        setLiveSegments(data.segments_saved || 0);
-
-        const segRes = await fetch(`${API}/api/live/segments/${liveJobId}`, { cache: "no-store" });
-        const segData = await segRes.json();
-        if (segRes.ok && active) {
-          setLiveSegmentItems(Array.isArray(segData.segments) ? segData.segments : []);
-        }
-      } catch (err: any) {
-        if (active) setLiveMessage(err.message || "Error consultando la captura.");
-      }
-    };
-
-    checkLiveStatus();
-    const interval = setInterval(checkLiveStatus, 5000);
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, [liveJobId]);
-
-  const handleStartLive = async () => {
-    if (!url.trim()) {
-      setError("Introduce un enlace de YouTube.");
-      return;
+    if (!analysisState) {
+      doAnalyze(false).catch(() => undefined);
     }
-    setLiveBusy(true);
-    setError("");
-    setLiveStatus("starting");
-    setLiveMessage("Iniciando captura del directo...");
-    setLiveSegments(0);
-    setLiveSegmentItems([]);
-    autoAnalyzedRef.current.clear();
+  }, [analysisState, doAnalyze]);
 
+  const rerender = async () => {
+    setRendering(true);
+    setRenderErr(null);
     try {
-      const response = await fetch(`${API}/api/live/start`, {
+      const res = await apiJson<{
+        ok: boolean;
+        filename: string;
+        download_url?: string;
+        srt_url?: string;
+      }>(`/api/render/${jobId}/${encodeURIComponent(clip.filename)}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: url.trim(),
-          subtitle_style: config.template,
-          subtitle_position: config.subtitlePosition,
-          subtitle_color: config.subtitleColor,
-          subtitle_size: config.subtitleSize,
-          subtitle_background: config.subtitleBackground,
-          subtitle_background_color: config.subtitleBackgroundColor,
-          subtitle_preset: config.subtitlePreset,
+          subtitles, style, position, size,
+          color: "#FFFFFF", highlight: "#00F2FE",
+          bg: "#000000", bg_opacity: 0.55,
+          vertical_mode: "crop",
         }),
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "No se pudo iniciar la captura.");
-      setLiveJobId(data.job_id);
-      setLiveStatus(data.status || "running");
-      setLiveMessage("Captura activa. Esperando fragmentos de 90 segundos...");
-    } catch (err: any) {
-      setError(err.message || "Error al iniciar la captura.");
-      setLiveStatus("error");
+      setLocalClip((prev) => ({
+        ...prev,
+        subtitles,
+        download_url: res.download_url
+          ? `${res.download_url}${res.download_url.includes("?") ? "&" : "?"}t=${Date.now()}`
+          : prev.download_url,
+        srt_url: res.srt_url || prev.srt_url,
+      }));
+      setVideoKey((k) => k + 1);
+    } catch (e: any) {
+      if (e instanceof AuthError) throw e;
+      setRenderErr(e?.message || "Render falló");
     } finally {
-      setLiveBusy(false);
+      setRendering(false);
     }
   };
 
-  const handleStopLive = async () => {
-    if (!liveJobId) return;
-    try {
-      await fetch(`${API}/api/live/stop/${liveJobId}`, { method: "POST" });
-      setLiveStatus("stopped");
-      setLiveMessage("Captura detenida.");
-    } catch (err: any) {
-      setError(err.message || "Error al detener la captura.");
-    }
-  };
-
-  const handleGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!url.trim()) {
-      setError("Introduce un enlace de YouTube.");
-      return;
-    }
-
-    setLoading(true);
-    setError("");
-    setProgressPercent(5);
-    setProgress("Conectando con el servidor...");
-
-    try {
-      const response = await fetch(`${API}/api/generate-clips`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: url.trim(),
-          category,
-          clip_count: 10,
-          clip_length: 30,
-          subtitle_style: config.template,
-          subtitle_position: config.subtitlePosition,
-          subtitle_color: config.subtitleColor,
-          subtitle_size: config.subtitleSize,
-          subtitle_background: config.subtitleBackground,
-          subtitle_background_color: config.subtitleBackgroundColor,
-          subtitle_preset: config.subtitlePreset,
-        }),
-      });
-
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Error al iniciar generación.");
-
-      const jobId = data.job_id;
-      let finished = false;
-
-      while (!finished) {
-        const progRes = await fetch(`${API}/api/progress/${jobId}`, { cache: "no-store" });
-        const progData = await progRes.json();
-        if (!progRes.ok) throw new Error(progData.detail || "Error consultando progreso.");
-
-        setProgress(progData.message || "Procesando...");
-        setProgressPercent(progData.percent || 0);
-        setCompletedClips(progData.completed_clips || 0);
-        setTotalClips(progData.total_clips || 10);
-
-        if (progData.status === "error") {
-          throw new Error(progData.error || "Falló la generación.");
-        }
-
-        if (progData.status === "completed") {
-          const normalized = (progData.clips || []).map((c: any, idx: number) =>
-            normalizeSingleClip(c, idx)
-          );
-          setClips(normalized);
-          setSelectedHistory(jobId);
-          setProgress("¡Generación completada!");
-          setProgressPercent(100);
-          await loadHistory();
-          finished = true;
-        } else {
-          await new Promise((r) => setTimeout(r, 1500));
-        }
-      }
-    } catch (err: any) {
-      setError(err.message || "No se pudo conectar con el backend.");
-      setProgress("");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleApplyClipSubtitle = async (clip: Clip) => {
-    if (!selectedHistory) return;
-    setSavingSubtitle(true);
-    try {
-      const response = await fetch(`${API}/api/re-render-clip-subtitle`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          job_id: selectedHistory,
-          clip_number: clip.id,
-          ...subtitleEditForm,
-        }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || "Error actualizando subtítulo.");
-
-      setClips((prev) =>
-        prev.map((item, idx) =>
-          item.id === clip.id ? normalizeSingleClip({ ...item, ...(data.clip || {}) }, idx) : item
-        )
-      );
-      setEditingClipId(null);
-    } catch (err: any) {
-      setError(err.message || "Error guardando estilo.");
-    } finally {
-      setSavingSubtitle(false);
-    }
-  };
-
-  const deleteHistoryItem = async (jobId: string) => {
-    try {
-      await fetch(`${API}/api/history/${jobId}`, { method: "DELETE" });
-      setHistory((prev) => prev.filter((h) => h.job_id !== jobId));
-      if (selectedHistory === jobId) {
-        setSelectedHistory(null);
-        setClips([]);
-      }
-    } catch {
-      setError("No se pudo eliminar del historial.");
-    }
-  };
-
-  const filteredAndSortedClips = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return clips
-      .filter((clip) => {
-        const matchesQ =
-          !q || clip.title.toLowerCase().includes(q) || clip.text.toLowerCase().includes(q);
-        const matchesDur =
-          durationFilter === "all" ||
-          (durationFilter === "under30" && clip.duration <= 30) ||
-          (durationFilter === "over30" && clip.duration > 30);
-        return matchesQ && matchesDur;
-      })
-      .sort((a, b) => {
-        if (sortBy === "score_asc") return a.score - b.score;
-        if (sortBy === "number_asc") return a.id - b.id;
-        return b.score - a.score;
-      });
-  }, [clips, searchQuery, durationFilter, sortBy]);
-
-  const geminiReady = Boolean(aiStatus?.gemini.configured);
-  const groqReady = Boolean(aiStatus?.groq.configured);
+  const videoUrl = resolveApiUrl(
+    localClip.download_url || `/download/clip/${jobId}/${encodeURIComponent(clip.filename)}`
+  );
+  const srtUrl = resolveApiUrl(
+    localClip.srt_url || `/download/srt/${jobId}/${encodeURIComponent(clip.srt_filename)}`
+  );
+  const finalVideoUrl = `${videoUrl}${videoUrl.includes("?") ? "&" : "?"}v=${videoKey}`;
 
   return (
-    <main
-      style={{
-        minHeight: "100vh",
-        background: "radial-gradient(circle at top, #10162B 0%, #070910 55%)",
-        color: "#F1F5F9",
-        fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
-      }}
-    >
-      <header
-        style={{
-          borderBottom: "1px solid rgba(0,242,254,0.14)",
-          backgroundColor: "rgba(9,12,22,0.92)",
-          backdropFilter: "blur(10px)",
-          position: "sticky",
-          top: 0,
-          zIndex: 30,
-        }}
-      >
-        <div
-          style={{
-            maxWidth: "1180px",
-            margin: "0 auto",
-            padding: "12px 20px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: "12px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <span
-              style={{
-                width: "28px",
-                height: "28px",
-                borderRadius: "8px",
-                background: "linear-gradient(135deg, #FF2A5F, #00F2FE)",
-                color: "#05070D",
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                fontSize: "12px",
-                fontWeight: 900,
-              }}
-            >
-              ▶
-            </span>
-            <span style={{ fontSize: "17px", fontWeight: 900, letterSpacing: "-0.02em" }}>
-              ClipVibe <span style={{ color: "#00F2FE" }}>AI</span>
-            </span>
+    <div className="neon-card p-4 flex flex-col md:flex-row gap-4">
+      <div className="flex flex-col items-center gap-2 md:w-[280px] shrink-0">
+        <div className="video-916">
+          <video
+            key={videoKey}
+            src={finalVideoUrl}
+            preload="metadata"
+            controls
+            playsInline
+            crossOrigin="anonymous"
+            className="w-full h-full object-cover"
+          />
+        </div>
+        <label className="flex items-center gap-2 text-xs opacity-90 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={onToggleSelect}
+            className="w-5 h-5 accent-cyan-400"
+          />
+          Incluir en publicaciones
+        </label>
+      </div>
+
+      <div className="flex-1 min-w-0 flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-base font-bold truncate">
+              {clip.title || clip.filename}
+            </h3>
+            <div className="text-xs opacity-70 mt-0.5">
+              {clip.category} · {fmtDuration(clip.start)}–{fmtDuration(clip.end)} (
+              {clip.duration.toFixed(1)}s)
+            </div>
+            {clip.hook && (
+              <p className="text-xs opacity-80 mt-1 line-clamp-2">{clip.hook}</p>
+            )}
           </div>
+        </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", fontSize: "12px" }}>
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: "7px",
-                backgroundColor: geminiReady ? "rgba(0,242,254,0.12)" : "#13192B",
-                border: "1px solid rgba(0,242,254,0.25)",
-                color: geminiReady ? "#00F2FE" : "#94A3B8",
-                fontWeight: 700,
-              }}
-            >
-              Gemini: {backendOffline ? "Offline" : aiStatus ? (geminiReady ? "Activo" : "Sin clave") : "..."}
-            </span>
+        <div className="flex flex-wrap gap-2">
+          <a
+            href={videoUrl}
+            download
+            target="_blank"
+            rel="noopener noreferrer"
+            className="neon-btn text-xs"
+            style={{ padding: "0 12px", display: "inline-flex", alignItems: "center" }}
+          >
+            ⬇ MP4
+          </a>
+          <a
+            href={srtUrl}
+            download
+            target="_blank"
+            rel="noopener noreferrer"
+            className="neon-btn text-xs"
+            style={{ padding: "0 12px", display: "inline-flex", alignItems: "center" }}
+          >
+            ⬇ SRT
+          </a>
+          <button
+            className="neon-btn text-xs"
+            onClick={() => setShowEditor((v) => !v)}
+            style={{ padding: "0 12px" }}
+          >
+            ✎ Subtítulos
+          </button>
+        </div>
 
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: "7px",
-                backgroundColor: groqReady ? "rgba(59,130,246,0.16)" : "#13192B",
-                border: "1px solid rgba(59,130,246,0.3)",
-                color: groqReady ? "#93C5FD" : "#94A3B8",
-                fontWeight: 700,
-              }}
-            >
-              Groq: {backendOffline ? "Offline" : aiStatus ? (groqReady ? "Activo" : "Sin clave") : "..."}
-            </span>
+        {showEditor && (
+          <div className="mt-1 space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <select className="neon-input text-xs" value={style} onChange={(e) => setStyle(e.target.value)}>
+                <option value="hormozi">Hormozi</option>
+                <option value="karaoke">Karaoke</option>
+                <option value="wordcut">Word-Cut</option>
+                <option value="sweep">Marker-Sweep</option>
+              </select>
+              <select className="neon-input text-xs" value={position} onChange={(e) => setPosition(e.target.value)}>
+                <option value="bottom">Abajo</option>
+                <option value="middle">Centro</option>
+                <option value="top">Arriba</option>
+              </select>
+              <input
+                className="neon-input text-xs"
+                type="number" min={20} max={140}
+                value={size}
+                onChange={(e) => setSize(Number(e.target.value) || 72)}
+                placeholder="Tamaño"
+              />
+            </div>
+
+            <div className="max-h-52 overflow-y-auto border border-cyan-500/20 rounded-lg p-2 space-y-1">
+              {subtitles.length === 0 && (
+                <div className="text-xs opacity-60">Sin palabras en este clip.</div>
+              )}
+              {subtitles.map((s, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <span className="text-[10px] font-mono opacity-50 w-14 shrink-0">
+                    {s.start.toFixed(2)}
+                  </span>
+                  <input
+                    className="neon-input text-xs"
+                    value={s.word}
+                    onChange={(e) => {
+                      const copy = subtitles.slice();
+                      copy[i] = { ...copy[i], word: e.target.value };
+                      setSubtitles(copy);
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+
+            {renderErr && (
+              <p className="text-xs" style={{ color: "var(--danger)" }}>
+                {renderErr}
+              </p>
+            )}
 
             <button
-              type="button"
-              onClick={() => {
-                loadAIStatus();
-                loadHistory();
-              }}
-              style={{
-                padding: "5px 11px",
-                borderRadius: "7px",
-                backgroundColor: "#141B2E",
-                border: "1px solid rgba(255,255,255,0.14)",
-                color: "#E2E8F0",
-                fontSize: "12px",
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
+              className="neon-btn text-xs w-full"
+              onClick={rerender}
+              disabled={rendering}
             >
-              ↻ Actualizar
+              {rendering ? "Re-renderizando…" : "Re-renderizar con cambios"}
             </button>
           </div>
+        )}
+
+        <ViralHUD
+          state={analysisState}
+          onRecalc={() => doAnalyze(true).catch(() => undefined)}
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Formulario de generación
+ * ============================================================ */
+const CATEGORIES = [
+  "General", "Humor", "Motivación", "Educativo",
+  "Noticias", "Podcast", "Gaming", "Deportes",
+];
+
+function GeneratorForm({
+  onStart,
+  busy,
+}: {
+  onStart: (payload: any) => void;
+  busy: boolean;
+}) {
+  const [url, setUrl] = useState("");
+  const [category, setCategory] = useState("General");
+  const [minDur, setMinDur] = useState(20);
+  const [maxDur, setMaxDur] = useState(60);
+  const [style, setStyle] = useState("hormozi");
+  const [position, setPosition] = useState("bottom");
+  const [vertical, setVertical] = useState("crop");
+
+  const submit = () => {
+    if (!url.trim()) return;
+    const safeMin = Math.max(5, Math.min(Number(minDur) || 20, 180));
+    const safeMax = Math.max(safeMin, Math.min(Number(maxDur) || 60, 300));
+    setMinDur(safeMin);
+    setMaxDur(safeMax);
+    onStart({
+      url: url.trim(), category,
+      min_duration: safeMin, max_duration: safeMax,
+      style, position,
+      size: 72, color: "#FFFFFF", highlight: "#00F2FE",
+      bg: "#000000", bg_opacity: 0.55,
+      vertical_mode: vertical,
+    });
+  };
+
+  return (
+    <div className="neon-card p-4 space-y-3">
+      <h2 className="text-lg font-bold">Generar clips desde YouTube</h2>
+      <input
+        className="neon-input"
+        placeholder="https://www.youtube.com/watch?v=..."
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        inputMode="url"
+        autoComplete="off"
+      />
+      <div className="grid grid-cols-2 gap-2">
+        <select className="neon-input text-sm" value={category} onChange={(e) => setCategory(e.target.value)}>
+          {CATEGORIES.map((c) => (
+            <option key={c} value={c}>{c}</option>
+          ))}
+        </select>
+        <select className="neon-input text-sm" value={style} onChange={(e) => setStyle(e.target.value)}>
+          <option value="hormozi">Subtítulo: Hormozi</option>
+          <option value="karaoke">Subtítulo: Karaoke</option>
+          <option value="wordcut">Subtítulo: Word-Cut</option>
+          <option value="sweep">Subtítulo: Marker-Sweep</option>
+        </select>
+        <select className="neon-input text-sm" value={position} onChange={(e) => setPosition(e.target.value)}>
+          <option value="bottom">Posición: Abajo</option>
+          <option value="middle">Posición: Centro</option>
+          <option value="top">Posición: Arriba</option>
+        </select>
+        <select className="neon-input text-sm" value={vertical} onChange={(e) => setVertical(e.target.value)}>
+          <option value="crop">Vertical: recorte centrado</option>
+          <option value="blur">Vertical: fondo desenfocado</option>
+        </select>
+        <input
+          className="neon-input text-sm" type="number" min={5} max={180}
+          value={minDur}
+          onChange={(e) => setMinDur(Number(e.target.value) || 20)}
+          placeholder="Duración mín (s)"
+        />
+        <input
+          className="neon-input text-sm" type="number" min={10} max={300}
+          value={maxDur}
+          onChange={(e) => setMaxDur(Number(e.target.value) || 60)}
+          placeholder="Duración máx (s)"
+        />
+      </div>
+      <button className="neon-btn w-full" onClick={submit} disabled={busy || !url.trim()}>
+        {busy ? "Procesando…" : "🚀 Generar clips"}
+      </button>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Módulo de Captura de Directos
+ * ============================================================ */
+function LiveModule() {
+  const [url, setUrl] = useState("");
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [analysisMap, setAnalysisMap] = useState<Record<string, AnalysisState>>({});
+
+  const start = async () => {
+    if (!url.trim()) return;
+    setStarting(true);
+    setErr(null);
+    try {
+      const res = await apiJson<{ job_id: string }>("/api/live/start", {
+        method: "POST",
+        body: JSON.stringify({ url: url.trim() }),
+      });
+      setJobId(res.job_id);
+    } catch (e: any) {
+      if (e instanceof AuthError) throw e;
+      setErr(e?.message || "No se pudo iniciar el directo");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const stop = async () => {
+    if (!jobId) return;
+    try {
+      await apiJson(`/api/live/stop/${jobId}`, { method: "POST" });
+    } catch {
+      /* ignore */
+    }
+    setJobId(null);
+    setJob(null);
+  };
+
+  useEffect(() => {
+    if (!jobId) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const j = await apiJson<Job>(`/api/live/status/${jobId}`);
+        if (!cancelled) setJob(j);
+      } catch {
+        /* ignore */
+      }
+    };
+    tick();
+    const int = setInterval(tick, 3000);
+    return () => {
+      cancelled = true;
+      clearInterval(int);
+    };
+  }, [jobId]);
+
+  const analyzeSegment = useCallback(
+    async (filename: string) => {
+      if (!jobId) return;
+      setAnalysisMap((m) => ({ ...m, [filename]: { status: "loading" } }));
+      try {
+        const res = await runWithQueue(() =>
+          apiJson<Analysis>(
+            `/api/live/analyze/${jobId}/${encodeURIComponent(filename)}`
+          )
+        );
+        setAnalysisMap((m) => ({ ...m, [filename]: { status: "done", data: res } }));
+      } catch (e: any) {
+        if (e instanceof AuthError) throw e;
+        setAnalysisMap((m) => ({
+          ...m,
+          [filename]: { status: "error", message: e?.message || "Error" },
+        }));
+      }
+    },
+    [jobId]
+  );
+
+  return (
+    <div className="neon-card p-4 space-y-3">
+      <h2 className="text-lg font-bold">
+        Captura de directos{" "}
+        {job?.segment_seconds === 15 ? "(Adaptativa)" : "(90 s)"}
+      </h2>
+      <input
+        className="neon-input"
+        placeholder="URL del directo de YouTube / Twitch / etc."
+        value={url}
+        onChange={(e) => setUrl(e.target.value)}
+        inputMode="url"
+      />
+      <div className="flex gap-2">
+        <button className="neon-btn flex-1" onClick={start} disabled={starting || !!jobId || !url.trim()}>
+          {starting ? "Iniciando…" : "● Iniciar captura"}
+        </button>
+        <button className="neon-btn neon-btn-danger flex-1" onClick={stop} disabled={!jobId}>
+          ■ Detener
+        </button>
+      </div>
+      {err && <p className="text-xs" style={{ color: "var(--danger)" }}>{err}</p>}
+
+      {job && (
+        <div className="text-xs opacity-80">
+          Job <span className="font-mono">{job.id}</span> · estado <b>{job.status}</b>
+          {job.segment_seconds === 15
+            ? " · captura adaptativa activa"
+            : job.segment_seconds
+            ? ` · segmentos de ${job.segment_seconds}s`
+            : ""}
+        </div>
+      )}
+
+      {job && job.segments && job.segments.length > 0 && (
+        <div className="space-y-2">
+          {job.segments.map((s) => {
+            const st = analysisMap[s.filename];
+            const fileUrl = resolveApiUrl(
+              s.download_url || s.url || `/api/live/file/${job.id}/${encodeURIComponent(s.filename)}`
+            );
+            return (
+              <div key={s.filename} className="neon-card p-3 flex flex-col md:flex-row gap-3">
+                <div className="w-full md:w-[240px]">
+                  <div className="video-916">
+                    <video
+                      src={fileUrl}
+                      preload="metadata"
+                      controls
+                      playsInline
+                      crossOrigin="anonymous"
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                </div>
+                <div className="flex-1 min-w-0 space-y-2">
+                  <div className="font-semibold truncate">{s.title || s.filename}</div>
+                  <div className="text-xs opacity-70">
+                    {fmtBytes(s.size)} · {fmtDuration(s.duration)}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href={fileUrl}
+                      download
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="neon-btn text-xs"
+                      style={{ padding: "0 12px", display: "inline-flex", alignItems: "center" }}
+                    >
+                      ⬇ Descargar
+                    </a>
+                    <button
+                      className="neon-btn text-xs"
+                      style={{ padding: "0 12px" }}
+                      onClick={() => analyzeSegment(s.filename)}
+                      disabled={st?.status === "loading"}
+                    >
+                      {st?.status === "loading" ? "Analizando…" : "🧠 Analizar viral"}
+                    </button>
+                  </div>
+                  {st?.status === "done" && (
+                    <ViralHUD state={st} onRecalc={() => analyzeSegment(s.filename)} />
+                  )}
+                  {st?.status === "error" && (
+                    <p className="text-xs" style={{ color: "var(--danger)" }}>
+                      {st.message}
+                    </p>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {job && (!job.segments || job.segments.length === 0) && (
+        <p className="text-xs opacity-60">
+          Aún no hay segmentos listos.{" "}
+          {job.segment_seconds === 15
+            ? "Los clips aparecerán cuando la IA detecte una pausa natural."
+            : "Los primeros aparecerán tras 90 s de captura."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================
+ * Centro de Publicaciones
+ * ============================================================ */
+function PublicationsCenter({
+  selectedClips,
+  jobId,
+  accounts,
+  onAccountsChanged,
+}: {
+  selectedClips: Clip[];
+  jobId: string | null;
+  accounts: Account[];
+  onAccountsChanged: () => void;
+}) {
+  const [platform, setPlatform] = useState<"tiktok" | "facebook">("tiktok");
+  const [name, setName] = useState("");
+  const [handle, setHandle] = useState("");
+  const [meta, setMeta] = useState<
+    Record<string, { accountId: string; description: string; hashtags: string[] }>
+  >({});
+  const [busy, setBusy] = useState(false);
+  const [tagInputs, setTagInputs] = useState<Record<string, string>>({});
+
+  const addAccount = async () => {
+    if (!name.trim()) return;
+    setBusy(true);
+    try {
+      await apiJson("/api/accounts", {
+        method: "POST",
+        body: JSON.stringify({
+          platform, name: name.trim(), handle: handle.trim(),
+        }),
+      });
+      setName(""); setHandle("");
+      onAccountsChanged();
+    } catch {
+      /* ignore */
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeAccount = async (id: string) => {
+    try {
+      await apiJson(`/api/accounts/${id}`, { method: "DELETE" });
+      onAccountsChanged();
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const metaFor = (fn: string) =>
+    meta[fn] || { accountId: accounts[0]?.id || "", description: "", hashtags: [] };
+
+  const updateMeta = (
+    fn: string,
+    patch: Partial<{ accountId: string; description: string; hashtags: string[] }>
+  ) => {
+    setMeta((m) => ({ ...m, [fn]: { ...metaFor(fn), ...patch } }));
+  };
+
+  const buildPackageText = (clip: Clip) => {
+    const m = metaFor(clip.filename);
+    const acc = accounts.find((a) => a.id === m.accountId);
+    return [
+      `Clip: ${clip.title || clip.filename}`,
+      acc ? `Cuenta: ${acc.name} ${acc.handle ? `(${acc.handle})` : ""} [${acc.platform}]` : "Cuenta: —",
+      "",
+      m.description || "",
+      "",
+      (m.hashtags.length ? m.hashtags : ["#viral", "#fyp"]).join(" "),
+    ].filter(Boolean).join("\n");
+  };
+
+  const copyPackage = async (clip: Clip) => {
+    try {
+      await navigator.clipboard.writeText(buildPackageText(clip));
+      alert("Paquete copiado al portapapeles.");
+    } catch {
+      alert("No se pudo copiar. Selecciona el texto manualmente.");
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="neon-card p-4 space-y-2">
+        <h2 className="text-lg font-bold">Cuentas de publicación</h2>
+        <p className="text-xs opacity-70">
+          Guarda tus perfiles localmente. La publicación automática vía API oficial requiere credenciales
+          propias; aquí preparamos el paquete (video + texto + hashtags).
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+          <select
+            className="neon-input text-sm"
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value as "tiktok" | "facebook")}
+          >
+            <option value="tiktok">TikTok</option>
+            <option value="facebook">Facebook</option>
+          </select>
+          <input className="neon-input text-sm" placeholder="Nombre del perfil"
+                 value={name} onChange={(e) => setName(e.target.value)} />
+          <input className="neon-input text-sm" placeholder="@usuario (opcional)"
+                 value={handle} onChange={(e) => setHandle(e.target.value)} />
+          <button type="button" className="neon-btn text-sm"
+                  onClick={addAccount} disabled={busy || !name.trim()}>
+            {busy ? "Guardando…" : "+ Añadir cuenta"}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2 pt-1">
+          {accounts.map((a) => (
+            <span key={a.id} className="chip text-xs">
+              {a.platform === "tiktok" ? "TikTok" : "Facebook"} · {a.name}
+              {a.handle ? ` (${a.handle})` : ""}
+              <button type="button" className="ml-2 opacity-70 hover:opacity-100"
+                      onClick={() => removeAccount(a.id)} title="Eliminar cuenta">
+                ✕
+              </button>
+            </span>
+          ))}
+          {accounts.length === 0 && (
+            <span className="text-xs opacity-60">Sin cuentas guardadas.</span>
+          )}
+        </div>
+      </div>
+
+      <div className="neon-card p-4 space-y-3">
+        <h2 className="text-lg font-bold">Cola de publicación</h2>
+        {!jobId && (
+          <p className="text-xs opacity-60">Genera o reabre un trabajo para preparar publicaciones.</p>
+        )}
+        {selectedClips.length === 0 && jobId && (
+          <p className="text-xs opacity-60">
+            Selecciona clips con la casilla &quot;Incluir en publicaciones&quot;.
+          </p>
+        )}
+
+        {selectedClips.map((clip) => {
+          const m = metaFor(clip.filename);
+          const tagInput = tagInputs[clip.filename] || "";
+          const addTag = () => {
+            const raw = tagInput.trim();
+            if (!raw) return;
+            const tag = raw.startsWith("#") ? raw : `#${raw}`;
+            if (!m.hashtags.includes(tag)) {
+              updateMeta(clip.filename, { hashtags: [...m.hashtags, tag] });
+            }
+            setTagInputs((prev) => ({ ...prev, [clip.filename]: "" }));
+          };
+          const videoUrl = resolveApiUrl(
+            clip.download_url || `/download/clip/${jobId}/${encodeURIComponent(clip.filename)}`
+          );
+          const srtUrl = resolveApiUrl(
+            clip.srt_url || `/download/srt/${jobId}/${encodeURIComponent(clip.srt_filename)}`
+          );
+          return (
+            <div key={clip.filename} className="neon-card p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="font-semibold truncate">{clip.title || clip.filename}</div>
+                <span className="chip text-[10px]">{clip.category}</span>
+              </div>
+              <select className="neon-input text-sm" value={m.accountId}
+                      onChange={(e) => updateMeta(clip.filename, { accountId: e.target.value })}>
+                <option value="">— Cuenta —</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>{a.platform} · {a.name}</option>
+                ))}
+              </select>
+              <textarea className="neon-input text-sm" rows={3} placeholder="Descripción del clip…"
+                        value={m.description}
+                        onChange={(e) => updateMeta(clip.filename, { description: e.target.value })} />
+              <div className="flex flex-wrap gap-1">
+                {m.hashtags.map((h, i) => (
+                  <span key={i} className="chip text-[10px]">
+                    {h}
+                    <button type="button" className="ml-1 opacity-70 hover:opacity-100"
+                            onClick={() => updateMeta(clip.filename, {
+                              hashtags: m.hashtags.filter((_, idx) => idx !== i),
+                            })}>
+                      ✕
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <input className="neon-input text-sm" placeholder="#hashtag"
+                       value={tagInput}
+                       onChange={(e) => setTagInputs((prev) => ({ ...prev, [clip.filename]: e.target.value }))}
+                       onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addTag(); } }} />
+                <button type="button" className="neon-btn text-xs"
+                        style={{ padding: "0 12px" }} onClick={addTag}>+</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="neon-btn text-xs"
+                        style={{ padding: "0 12px" }} onClick={() => copyPackage(clip)}>
+                  📋 Copiar paquete
+                </button>
+                <a href={videoUrl} download target="_blank" rel="noopener noreferrer"
+                   className="neon-btn text-xs"
+                   style={{ padding: "0 12px", display: "inline-flex", alignItems: "center" }}>
+                  ⬇ Descargar video
+                </a>
+                <a href={srtUrl} download target="_blank" rel="noopener noreferrer"
+                   className="neon-btn text-xs"
+                   style={{ padding: "0 12px", display: "inline-flex", alignItems: "center" }}>
+                  ⬇ SRT
+                </a>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Historial
+ * ============================================================ */
+function HistorySection({
+  items,
+  onReopen,
+  onDelete,
+}: {
+  items: HistoryItem[];
+  onReopen: (id: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  return (
+    <div className="neon-card p-4 space-y-2">
+      <h2 className="text-lg font-bold">Historial</h2>
+      {items.length === 0 && <p className="text-xs opacity-60">Sin trabajos registrados.</p>}
+      <div className="space-y-2">
+        {items.map((h) => (
+          <div key={h.id} className="neon-card p-3 flex flex-col md:flex-row md:items-center gap-2">
+            <div className="flex-1 min-w-0">
+              <div className="text-sm font-semibold truncate">
+                {h.type === "live" ? "🎥 Directo" : "🎬 Clip"} · {h.id}
+              </div>
+              <div className="text-xs opacity-70 truncate">{h.url || "—"}</div>
+              <div className="text-[11px] opacity-60">
+                {h.status} · {h.clips_count || 0} clips
+                {h.created_at ? ` · ${new Date(h.created_at).toLocaleString()}` : ""}
+              </div>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <button className="neon-btn text-xs" style={{ padding: "0 12px" }}
+                      onClick={() => onReopen(h.id)}>Reabrir</button>
+              <button className="neon-btn neon-btn-danger text-xs"
+                      style={{ padding: "0 12px" }} onClick={() => onDelete(h.id)}>✕</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================
+ * Página principal
+ * ============================================================ */
+type Tab = "generate" | "live" | "publish" | "history";
+
+export default function Page() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authed, setAuthed] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AIStatus | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+
+  const [tab, setTab] = useState<Tab>("generate");
+  const [history, setHistory] = useState<HistoryItem[]>([]);
+
+  const [currentJob, setCurrentJob] = useState<Job | null>(null);
+  const [genBusy, setGenBusy] = useState(false);
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [analysisMap, setAnalysisMap] = useState<Record<string, AnalysisState>>({});
+  const [selectedFilenames, setSelectedFilenames] = useState<Set<string>>(new Set());
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+
+  const [filterText, setFilterText] = useState("");
+  const [filterCategory, setFilterCategory] = useState("");
+  const [minScore, setMinScore] = useState(0);
+  const [sortBy, setSortBy] = useState<"recent" | "score">("recent");
+
+  useEffect(() => {
+    const bootstrap = async () => {
+      try {
+        const a = await fetch(resolveApiUrl("/api/auth/status"), {
+          cache: "no-store", mode: "cors",
+        }).then((r) => r.json());
+        setAuthStatus(a);
+        const token = getStoredToken();
+        if (a.auth_required && !token) {
+          setAuthed(false);
+          return;
+        }
+        await apiJson("/api/history");
+        setAuthed(true);
+      } catch (e) {
+        if (e instanceof AuthError) {
+          setAuthed(false);
+        } else {
+          setBootstrapError((e as Error)?.message || "No se pudo contactar al backend.");
+          setAuthed(true);
+        }
+      }
+    };
+    bootstrap();
+  }, []);
+
+  const handleLogin = async (pwd: string) => {
+    if (!pwd.trim()) return;
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch(resolveApiUrl("/api/login"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+        mode: "cors",
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLoginError(data.detail || "Contraseña incorrecta");
+        return;
+      }
+      if (data.token) setStoredToken(data.token);
+      setAuthed(true);
+    } catch {
+      setLoginError("No se pudo contactar al servidor.");
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = () => { setStoredToken(""); setAuthed(false); };
+
+  const handleAuthError = useCallback(() => { setStoredToken(""); setAuthed(false); }, []);
+
+  const loadAiStatus = useCallback(async () => {
+    try {
+      const res = await apiJson<AIStatus>("/api/ai-status");
+      setAiStatus(res);
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+    }
+  }, [handleAuthError]);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const res = await apiJson<HistoryItem[]>("/api/history");
+      setHistory(res);
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+    }
+  }, [handleAuthError]);
+
+  const loadAccounts = useCallback(async () => {
+    try {
+      const res = await apiJson<Account[]>("/api/accounts");
+      setAccounts(res);
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+    }
+  }, [handleAuthError]);
+
+  useEffect(() => {
+    if (!authed) return;
+    loadAiStatus(); loadHistory(); loadAccounts();
+  }, [authed, loadAiStatus, loadHistory, loadAccounts]);
+
+  useEffect(() => {
+    if (!currentJob?.id) return;
+    const active = ["pending", "queued", "downloading", "transcribing",
+                    "analyzing", "rendering", "starting"].includes(currentJob.status);
+    if (!active) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const j = await apiJson<Job>(`/api/progress/${currentJob.id}`);
+        if (cancelled) return;
+        setCurrentJob(j);
+        if (j.clips && j.clips.length > 0) setClips(j.clips);
+        if (j.status === "done" || j.status === "error") {
+          setGenBusy(false); loadHistory();
+        }
+      } catch (e) {
+        if (e instanceof AuthError) handleAuthError();
+      }
+    };
+    const int = setInterval(tick, 1600);
+    return () => { cancelled = true; clearInterval(int); };
+  }, [currentJob?.id, currentJob?.status, loadHistory, handleAuthError]);
+
+  const startGeneration = useCallback(async (payload: any) => {
+    setGenBusy(true); setClips([]); setSelectedFilenames(new Set()); setAnalysisMap({});
+    try {
+      const res = await apiJson<{ job_id: string }>("/api/generate", {
+        method: "POST", body: JSON.stringify(payload),
+      });
+      setCurrentJob({
+        id: res.job_id, type: "clip", status: "pending",
+        progress: 0, message: "En cola…",
+      } as Job);
+      loadHistory();
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+      else setGenBusy(false);
+    }
+  }, [handleAuthError, loadHistory]);
+
+  const reopenJob = useCallback(async (id: string) => {
+    try {
+      const j = await apiJson<Job>(`/api/progress/${id}`);
+      setCurrentJob(j);
+      setClips(j.clips || []);
+      setSelectedFilenames(new Set());
+      setAnalysisMap({});
+      setTab("generate");
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+    }
+  }, [handleAuthError]);
+
+  const deleteJob = useCallback(async (id: string) => {
+    if (!confirm("¿Eliminar este trabajo y sus archivos?")) return;
+    try {
+      await apiJson(`/api/history/${id}`, { method: "DELETE" });
+      if (currentJob?.id === id) { setCurrentJob(null); setClips([]); }
+      loadHistory();
+    } catch (e) {
+      if (e instanceof AuthError) handleAuthError();
+    }
+  }, [currentJob?.id, handleAuthError, loadHistory]);
+
+  const onAnalysis = useCallback((filename: string, state: AnalysisState) => {
+    setAnalysisMap((m) => ({ ...m, [filename]: state }));
+  }, []);
+
+  const toggleSelect = useCallback((filename: string) => {
+    setSelectedFilenames((prev) => {
+      const next = new Set(prev);
+      if (next.has(filename)) next.delete(filename); else next.add(filename);
+      return next;
+    });
+  }, []);
+
+  const filteredClips = useMemo(() => {
+    let list = clips.slice();
+    const q = filterText.trim().toLowerCase();
+    if (q) {
+      list = list.filter((c) =>
+        [c.title, c.hook, c.filename, c.category].some((s) => (s || "").toLowerCase().includes(q))
+      );
+    }
+    if (filterCategory) list = list.filter((c) => c.category === filterCategory);
+    if (minScore > 0) {
+      list = list.filter((c) => {
+        const st = analysisMap[c.filename];
+        const score = st && st.status === "done" ? st.data.overall_score : -1;
+        return score >= minScore;
+      });
+    }
+    if (sortBy === "score") {
+      list.sort((a, b) => {
+        const sa = analysisMap[a.filename];
+        const sb = analysisMap[b.filename];
+        const va = sa && sa.status === "done" ? sa.data.overall_score : -1;
+        const vb = sb && sb.status === "done" ? sb.data.overall_score : -1;
+        return vb - va;
+      });
+    }
+    return list;
+  }, [clips, filterText, filterCategory, minScore, sortBy, analysisMap]);
+
+  const selectedClips: Clip[] = useMemo(
+    () => clips.filter((c) => selectedFilenames.has(c.filename)),
+    [clips, selectedFilenames]
+  );
+
+  if (authStatus?.auth_required && !authed) {
+    return <LoginScreen onLogin={handleLogin} error={loginError} busy={loginBusy} />;
+  }
+
+  return (
+    <div className="min-h-screen w-full max-w-3xl mx-auto p-4 pb-24 space-y-4">
+      <header className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-extrabold leading-none">
+            ClipVibe <span style={{ color: "var(--accent)" }}>AI</span>
+          </h1>
+          <p className="text-xs opacity-60 mt-1">
+            Clips verticales virales · 100% nube
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button className="neon-btn text-xs" style={{ padding: "0 12px" }}
+                  onClick={loadAiStatus} title="Refrescar estado">↻</button>
+          {authStatus?.auth_required && (
+            <button className="neon-btn text-xs" style={{ padding: "0 12px" }}
+                    onClick={handleLogout} title="Cerrar sesión">Salir</button>
+          )}
         </div>
       </header>
 
-      <div style={{ maxWidth: "1180px", margin: "0 auto", padding: "28px 20px 64px" }}>
-        <section style={{ textAlign: "center", marginBottom: "26px" }}>
-          <h1
-            style={{
-              fontSize: "clamp(26px, 4vw, 40px)",
-              fontWeight: 900,
-              margin: "0 0 8px",
-              letterSpacing: "-0.03em",
-            }}
-          >
-            Turn Long Videos Into <span style={{ color: "#00F2FE" }}>Viral Shorts</span> Instantly
-          </h1>
-          <p style={{ color: "#94A3B8", fontSize: "14px", margin: "0 auto 20px", maxWidth: "620px" }}>
-            Pega un enlace de YouTube o directo en vivo. Detectamos los mejores momentos y mostramos su potencial viral al instante.
-          </p>
+      {bootstrapError && (
+        <div className="neon-card p-3 text-xs" style={{ color: "var(--danger)" }}>
+          ⚠️ {bootstrapError}
+          <br />
+          <span className="opacity-70">
+            API: {API_BASE || "(relativo — no definido)"}
+          </span>
+        </div>
+      )}
 
-          <form
-            onSubmit={handleGenerate}
-            style={{
-              display: "flex",
-              gap: "10px",
-              flexWrap: "wrap",
-              padding: "12px",
-              borderRadius: "14px",
-              backgroundColor: "#0D1222",
-              border: "1px solid rgba(59,130,246,0.28)",
-              boxShadow: "0 10px 30px rgba(0,0,0,0.45)",
-            }}
-          >
-            <input
-              type="text"
-              placeholder="https://www.youtube.com/watch?v=... o https://www.youtube.com/live/..."
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              style={{
-                flex: "1 1 320px",
-                padding: "12px 14px",
-                borderRadius: "10px",
-                backgroundColor: "#070A14",
-                border: "1px solid rgba(255,255,255,0.12)",
-                color: "#FFFFFF",
-                fontSize: "14px",
-                outline: "none",
-              }}
-            />
+      <StatusBar status={aiStatus} />
 
-            <select
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-              style={{
-                padding: "12px 14px",
-                borderRadius: "10px",
-                backgroundColor: "#070A14",
-                border: "1px solid rgba(255,255,255,0.12)",
-                color: "#E2E8F0",
-                fontSize: "13px",
-              }}
-            >
-              <option value="automatic">Automático (IA)</option>
-              <option value="bromas">Risa / Bromas</option>
-              <option value="sorpresa">Sorpresa / Caídas</option>
-              <option value="discusiones">Debates / Peleas</option>
-              <option value="historias">Historias</option>
-            </select>
-
-            <button
-              type="submit"
-              disabled={loading}
-              style={{
-                padding: "12px 22px",
-                borderRadius: "10px",
-                background: "linear-gradient(135deg, #3B82F6, #00F2FE)",
-                color: "#05070D",
-                fontWeight: 800,
-                fontSize: "14px",
-                border: "none",
-                cursor: loading ? "wait" : "pointer",
-              }}
-            >
-              {loading ? `Generando (${progressPercent}%)...` : "Generate Clips"}
-            </button>
-          </form>
-
-          {error && (
-            <p style={{ color: "#FF6B8B", fontSize: "13px", marginTop: "10px", fontWeight: 600 }}>
-              {error}
-            </p>
-          )}
-
-          {progress && (
-            <div
-              style={{
-                marginTop: "12px",
-                padding: "10px 14px",
-                borderRadius: "10px",
-                backgroundColor: "rgba(0,242,254,0.08)",
-                border: "1px solid rgba(0,242,254,0.25)",
-                fontSize: "13px",
-                color: "#A5F3FC",
-              }}
-            >
-              {progress} ({completedClips}/{totalClips} clips · {progressPercent}%)
-            </div>
-          )}
-        </section>
-
-        <section
-          style={{
-            marginBottom: "28px",
-            padding: "18px",
-            borderRadius: "16px",
-            backgroundColor: "#0D1222",
-            border: "1px solid rgba(0,242,254,0.2)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              flexWrap: "wrap",
-              gap: "10px",
-              marginBottom: "14px",
-            }}
-          >
-            <div>
-              <h2 style={{ margin: 0, fontSize: "18px", fontWeight: 800 }}>
-                Captura de directos
-              </h2>
-              <p style={{ margin: "2px 0 0", fontSize: "12px", color: "#94A3B8" }}>
-                Captura y guarda automáticamente fragmentos verticales de 90 segundos con previsualización Viral AI.
-              </p>
-            </div>
-
-            <span
-              style={{
-                padding: "4px 10px",
-                borderRadius: "999px",
-                fontSize: "11px",
-                fontWeight: 800,
-                backgroundColor: liveStatus === "running" ? "rgba(16,185,129,0.16)" : "rgba(255,255,255,0.06)",
-                border: liveStatus === "running" ? "1px solid rgba(16,185,129,0.45)" : "1px solid rgba(255,255,255,0.12)",
-                color: liveStatus === "running" ? "#6EE7B7" : "#94A3B8",
-              }}
-            >
-              ● {liveStatus ? liveStatus.toUpperCase() : "INACTIVO"}
-            </span>
-          </div>
-
-          <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginBottom: "14px" }}>
-            <button
-              type="button"
-              onClick={handleStartLive}
-              disabled={liveBusy}
-              style={{
-                flex: "1 1 240px",
-                padding: "11px 16px",
-                borderRadius: "10px",
-                background: "linear-gradient(135deg, #2563EB, #00F2FE)",
-                color: "#05070D",
-                fontWeight: 800,
-                border: "none",
-                cursor: liveBusy ? "wait" : "pointer",
-              }}
-            >
-              ▶ Obtener fragmentos de 90 segundos
-            </button>
-
-            <button
-              type="button"
-              onClick={handleStopLive}
-              disabled={!liveJobId || liveStatus !== "running"}
-              style={{
-                padding: "11px 18px",
-                borderRadius: "10px",
-                backgroundColor: "rgba(255,42,95,0.15)",
-                border: "1px solid rgba(255,42,95,0.45)",
-                color: "#FF6B8B",
-                fontWeight: 700,
-                cursor: liveJobId && liveStatus === "running" ? "pointer" : "not-allowed",
-              }}
-            >
-              ■ Detener captura
-            </button>
-          </div>
-
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-              gap: "10px",
-              marginBottom: liveSegmentItems.length > 0 ? "18px" : "0",
-            }}
-          >
-            <div style={{ padding: "10px 12px", borderRadius: "10px", backgroundColor: "#080B16", border: "1px solid rgba(255,255,255,0.08)" }}>
-              <div style={{ fontSize: "11px", color: "#94A3B8" }}>Estado del directo</div>
-              <div style={{ fontSize: "14px", fontWeight: 700, color: "#E2E8F0", marginTop: "2px" }}>
-                {liveMessage || "Listo para iniciar"}
-              </div>
-            </div>
-
-            <div style={{ padding: "10px 12px", borderRadius: "10px", backgroundColor: "#080B16", border: "1px solid rgba(255,255,255,0.08)" }}>
-              <div style={{ fontSize: "11px", color: "#94A3B8" }}>Fragmentos guardados</div>
-              <div style={{ fontSize: "20px", fontWeight: 900, color: "#00F2FE" }}>
-                {liveSegments}
-              </div>
-            </div>
-          </div>
-
-          {liveSegmentItems.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-              {liveSegmentItems.map((seg, idx) => {
-                const isSelected = selectedSegments.includes(seg.filename);
-                const caption = segmentCaptions[seg.filename] ?? "";
-                const analysis =
-                  liveViralResults[seg.filename] || buildFallbackAnalysis(seg.filename, caption);
-
-                return (
-                  <article
-                    key={seg.filename}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "minmax(150px, 175px) 1fr",
-                      gap: "14px",
-                      padding: "12px",
-                      borderRadius: "14px",
-                      backgroundColor: "#080B16",
-                      border: isSelected
-                        ? "1px solid #00F2FE"
-                        : "1px solid rgba(255,255,255,0.1)",
-                      aspectRatio: "19 / 6",
-                      minHeight: "235px",
-                      alignItems: "stretch",
-                    }}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "11px" }}>
-                        <span style={{ fontWeight: 800, color: "#00F2FE" }}>Fragmento #{idx + 1}</span>
-                        <label style={{ display: "flex", alignItems: "center", gap: "4px", color: "#CBD5E1", cursor: "pointer" }}>
-                          <input
-                            type="checkbox"
-                            checked={isSelected}
-                            onChange={(e) =>
-                              setSelectedSegments((prev) =>
-                                e.target.checked
-                                  ? [...prev, seg.filename]
-                                  : prev.filter((item) => item !== seg.filename)
-                              )
-                            }
-                          />
-                          Publicar
-                        </label>
-                      </div>
-
-                      <div
-                        style={{
-                          position: "relative",
-                          flex: 1,
-                          borderRadius: "10px",
-                          overflow: "hidden",
-                          backgroundColor: "#000000",
-                          border: "1px solid rgba(255,255,255,0.12)",
-                          minHeight: "130px",
-                        }}
-                      >
-                        <video
-                          src={seg.url}
-                          controls
-                          playsInline
-                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                        />
-                        {caption && (
-                          <div
-                            style={{
-                              position: "absolute",
-                              bottom: "28px",
-                              left: "6px",
-                              right: "6px",
-                              textAlign: "center",
-                              backgroundColor: "rgba(0,0,0,0.75)",
-                              color: "#FFFFFF",
-                              fontSize: "11px",
-                              fontWeight: 800,
-                              padding: "3px 6px",
-                              borderRadius: "6px",
-                              pointerEvents: "none",
-                            }}
-                          >
-                            {caption}
-                          </div>
-                        )}
-                      </div>
-
-                      <input
-                        type="text"
-                        placeholder="Subtítulo rápido..."
-                        value={caption}
-                        onChange={(e) =>
-                          setSegmentCaptions((prev) => ({ ...prev, [seg.filename]: e.target.value }))
-                        }
-                        style={{
-                          padding: "5px 8px",
-                          borderRadius: "6px",
-                          backgroundColor: "#111629",
-                          border: "1px solid rgba(255,255,255,0.12)",
-                          color: "#F8FAFC",
-                          fontSize: "11px",
-                        }}
-                      />
-
-                      <a
-                        href={seg.url}
-                        download={seg.filename}
-                        style={{
-                          textAlign: "center",
-                          padding: "5px 8px",
-                          borderRadius: "6px",
-                          backgroundColor: "rgba(59,130,246,0.18)",
-                          border: "1px solid rgba(59,130,246,0.4)",
-                          color: "#93C5FD",
-                          fontSize: "11px",
-                          fontWeight: 700,
-                          textDecoration: "none",
-                        }}
-                      >
-                        ↓ Descargar
-                      </a>
-                    </div>
-
-                    <ViralHudPanel
-                      analysis={analysis}
-                      busy={liveViralBusy[seg.filename]}
-                      onRefresh={() => analyzeLiveSegment(seg.filename)}
-                      liveSubtitle={caption}
-                    />
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {clips.length > 0 && (
-          <section style={{ marginBottom: "28px" }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "10px",
-                marginBottom: "14px",
-              }}
-            >
-              <h2 style={{ margin: 0, fontSize: "19px", fontWeight: 800 }}>
-                Clips Generados ({filteredAndSortedClips.length})
-              </h2>
-
-              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                <input
-                  type="text"
-                  placeholder="Buscar en clips..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  style={{
-                    padding: "7px 11px",
-                    borderRadius: "8px",
-                    backgroundColor: "#0D1222",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#FFFFFF",
-                    fontSize: "12px",
-                  }}
-                />
-                <select
-                  value={durationFilter}
-                  onChange={(e) => setDurationFilter(e.target.value)}
-                  style={{
-                    padding: "7px 10px",
-                    borderRadius: "8px",
-                    backgroundColor: "#0D1222",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#E2E8F0",
-                    fontSize: "12px",
-                  }}
-                >
-                  <option value="all">Todas las duraciones</option>
-                  <option value="under30">≤ 30s</option>
-                  <option value="over30">&gt; 30s</option>
-                </select>
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value)}
-                  style={{
-                    padding: "7px 10px",
-                    borderRadius: "8px",
-                    backgroundColor: "#0D1222",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#E2E8F0",
-                    fontSize: "12px",
-                  }}
-                >
-                  <option value="score_desc">Mayor viralidad</option>
-                  <option value="score_asc">Menor viralidad</option>
-                  <option value="number_asc">Orden cronológico</option>
-                </select>
-              </div>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-              {filteredAndSortedClips.map((clip, index) => {
-                const autoAnalysis = buildFallbackAnalysis(
-                  `clip_${clip.id}`,
-                  clip.text,
-                  clip.score
-                );
-
-                return (
-                  <article
-                    key={clip.id}
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "minmax(150px, 175px) 1fr",
-                      gap: "14px",
-                      padding: "12px",
-                      borderRadius: "14px",
-                      backgroundColor: "#0D1222",
-                      border: "1px solid rgba(255,255,255,0.1)",
-                      aspectRatio: "19 / 6",
-                      minHeight: "235px",
-                    }}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "11px" }}>
-                        <span style={{ fontWeight: 800, color: "#FF2A5F" }}>Clip #{clip.id}</span>
-                        <span style={{ color: "#94A3B8" }}>
-                          {clip.start} - {clip.end}
-                        </span>
-                      </div>
-
-                      <div
-                        style={{
-                          flex: 1,
-                          borderRadius: "10px",
-                          overflow: "hidden",
-                          backgroundColor: "#000000",
-                          minHeight: "130px",
-                        }}
-                      >
-                        <video
-                          ref={(el) => {
-                            videoRefs.current[index] = el;
-                          }}
-                          src={clip.download_url}
-                          controls
-                          playsInline
-                          onPlay={() => {
-                            videoRefs.current.forEach((v, i) => {
-                              if (v && i !== index) v.pause();
-                            });
-                          }}
-                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
-                        />
-                      </div>
-
-                      <div style={{ display: "flex", gap: "6px" }}>
-                        <a
-                          href={clip.download_url}
-                          download={`clip_${clip.id}.mp4`}
-                          style={{
-                            flex: 1,
-                            textAlign: "center",
-                            padding: "5px",
-                            borderRadius: "6px",
-                            backgroundColor: "rgba(0,242,254,0.14)",
-                            border: "1px solid rgba(0,242,254,0.35)",
-                            color: "#00F2FE",
-                            fontSize: "11px",
-                            fontWeight: 700,
-                            textDecoration: "none",
-                          }}
-                        >
-                          ↓ MP4
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setEditingClipId(editingClipId === clip.id ? null : clip.id)
-                          }
-                          style={{
-                            padding: "5px 8px",
-                            borderRadius: "6px",
-                            backgroundColor: "rgba(255,255,255,0.08)",
-                            border: "1px solid rgba(255,255,255,0.16)",
-                            color: "#E2E8F0",
-                            fontSize: "11px",
-                            cursor: "pointer",
-                          }}
-                        >
-                          ✎ Subtítulos
-                        </button>
-                      </div>
-
-                      {editingClipId === clip.id && (
-                        <div style={{ display: "flex", gap: "4px" }}>
-                          <select
-                            value={subtitleEditForm.subtitle_position}
-                            onChange={(e) =>
-                              setSubtitleEditForm({
-                                ...subtitleEditForm,
-                                subtitle_position: e.target.value,
-                              })
-                            }
-                            style={{ flex: 1, fontSize: "10px", background: "#070910", color: "#fff" }}
-                          >
-                            <option value="bottom">Abajo</option>
-                            <option value="center">Centro</option>
-                            <option value="top">Arriba</option>
-                          </select>
-                          <button
-                            type="button"
-                            disabled={savingSubtitle}
-                            onClick={() => handleApplyClipSubtitle(clip)}
-                            style={{
-                              fontSize: "10px",
-                              padding: "3px 6px",
-                              background: "#00F2FE",
-                              color: "#000",
-                              border: "none",
-                              borderRadius: "4px",
-                              fontWeight: 700,
-                            }}
-                          >
-                            OK
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <ViralHudPanel analysis={autoAnalysis} liveSubtitle={clip.text} />
-                  </article>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        <section
-          style={{
-            marginBottom: "28px",
-            padding: "18px",
-            borderRadius: "16px",
-            backgroundColor: "#0D1222",
-            border: "1px solid rgba(59,130,246,0.25)",
-          }}
-        >
-          <h2 style={{ margin: "0 0 6px", fontSize: "18px", fontWeight: 800 }}>
-            Centro de Publicaciones
-          </h2>
-          <p style={{ margin: "0 0 12px", fontSize: "12px", color: "#94A3B8" }}>
-            Fragmentos seleccionados: <strong style={{ color: "#00F2FE" }}>{selectedSegments.length}</strong>
-          </p>
-
-          <div style={{ display: "flex", gap: "18px", flexWrap: "wrap", marginBottom: "14px" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
-              <input
-                type="checkbox"
-                checked={publishToTikTok}
-                onChange={(e) => setPublishToTikTok(e.target.checked)}
-              />
-              TikTok
-            </label>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px" }}>
-              <input
-                type="checkbox"
-                checked={publishToFacebook}
-                onChange={(e) => setPublishToFacebook(e.target.checked)}
-              />
-              Facebook
-            </label>
-          </div>
-
-          {publishToTikTok && (
-            <div style={{ padding: "12px", borderRadius: "10px", backgroundColor: "#080B16", marginBottom: "12px" }}>
-              <div style={{ fontSize: "13px", fontWeight: 700, marginBottom: "8px" }}>Cuentas de TikTok</div>
-              <div style={{ display: "flex", gap: "8px", marginBottom: "10px" }}>
-                <input
-                  type="text"
-                  placeholder="@usuario"
-                  value={newTikTokAccount}
-                  onChange={(e) => setNewTikTokAccount(e.target.value)}
-                  style={{
-                    flex: 1,
-                    padding: "8px 10px",
-                    borderRadius: "7px",
-                    backgroundColor: "#111629",
-                    border: "1px solid rgba(255,255,255,0.12)",
-                    color: "#FFFFFF",
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const acc = newTikTokAccount.trim();
-                    if (!acc || tiktokAccounts.includes(acc)) return;
-                    const updated = [...tiktokAccounts, acc];
-                    setTiktokAccounts(updated);
-                    localStorage.setItem("clipvibe_tiktok_accounts", JSON.stringify(updated));
-                    setNewTikTokAccount("");
-                  }}
-                  style={{
-                    padding: "8px 14px",
-                    borderRadius: "7px",
-                    backgroundColor: "#3B82F6",
-                    color: "#FFFFFF",
-                    border: "none",
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  Añadir
-                </button>
-              </div>
-
-              {tiktokAccounts.map((account) => (
-                <div key={account} style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px", fontSize: "13px" }}>
-                  <input
-                    type="checkbox"
-                    checked={selectedTikTokAccounts.includes(account)}
-                    onChange={(e) =>
-                      setSelectedTikTokAccounts((prev) =>
-                        e.target.checked ? [...prev, account] : prev.filter((a) => a !== account)
-                      )
-                    }
-                  />
-                  <span>{account}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const updated = tiktokAccounts.filter((a) => a !== account);
-                      setTiktokAccounts(updated);
-                      localStorage.setItem("clipvibe_tiktok_accounts", JSON.stringify(updated));
-                    }}
-                    style={{
-                      marginLeft: "auto",
-                      background: "transparent",
-                      border: "none",
-                      color: "#FF6B8B",
-                      cursor: "pointer",
-                    }}
-                  >
-                    Eliminar
-                  </button>
-                </div>
-              ))}
-
-              <textarea
-                placeholder="Descripción para TikTok..."
-                value={tiktokCaption}
-                onChange={(e) => setTiktokCaption(e.target.value)}
-                rows={2}
-                style={{
-                  width: "100%",
-                  marginTop: "8px",
-                  padding: "8px",
-                  borderRadius: "7px",
-                  backgroundColor: "#111629",
-                  border: "1px solid rgba(255,255,255,0.12)",
-                  color: "#FFFFFF",
-                  boxSizing: "border-box",
-                }}
-              />
-            </div>
-          )}
-
-          {publishToFacebook && (
-            <div style={{ padding: "12px", borderRadius: "10px", backgroundColor: "#080B16", marginBottom: "12px" }}>
-              <textarea
-                placeholder="Descripción para Facebook Reels..."
-                value={facebookCaption}
-                onChange={(e) => setFacebookCaption(e.target.value)}
-                rows={2}
-                style={{
-                  width: "100%",
-                  padding: "8px",
-                  borderRadius: "7px",
-                  backgroundColor: "#111629",
-                  border: "1px solid rgba(255,255,255,0.12)",
-                  color: "#FFFFFF",
-                  boxSizing: "border-box",
-                }}
-              />
-            </div>
-          )}
-
-          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginBottom: "12px" }}>
-            {AVAILABLE_HASHTAGS.map((tag) => {
-              const active = selectedHashtags.includes(tag);
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => {
-                    setSelectedHashtags((prev) =>
-                      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
-                    );
-                    setTiktokCaption((prev) => (prev.includes(tag) ? prev : `${prev} ${tag}`.trim()));
-                    setFacebookCaption((prev) => (prev.includes(tag) ? prev : `${prev} ${tag}`.trim()));
-                  }}
-                  style={{
-                    padding: "4px 9px",
-                    borderRadius: "999px",
-                    fontSize: "11px",
-                    backgroundColor: active ? "rgba(0,242,254,0.18)" : "#111629",
-                    border: active ? "1px solid #00F2FE" : "1px solid rgba(255,255,255,0.1)",
-                    color: active ? "#00F2FE" : "#94A3B8",
-                    cursor: "pointer",
-                  }}
-                >
-                  {tag}
-                </button>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowPublishPreview(!showPublishPreview)}
-            style={{
-              padding: "10px 18px",
-              borderRadius: "8px",
-              background: "linear-gradient(135deg, #FF2A5F, #3B82F6)",
-              color: "#FFFFFF",
-              fontWeight: 700,
-              border: "none",
-              cursor: "pointer",
-            }}
-          >
-            Revisar antes de publicar
+      <nav className="flex gap-2 overflow-x-auto">
+        {([
+          ["generate", "🎬 Generar"],
+          ["live", "🎥 Directos"],
+          ["publish", "📤 Publicar"],
+          ["history", "🕘 Historial"],
+        ] as Array<[Tab, string]>).map(([key, label]) => (
+          <button key={key} onClick={() => setTab(key)}
+                  className={classNames("neon-btn text-sm", tab === key && "!bg-cyan-500/20")}
+                  style={{ padding: "0 14px", whiteSpace: "nowrap" }}>
+            {label}
           </button>
+        ))}
+      </nav>
 
-          {showPublishPreview && (
-            <div style={{ marginTop: "12px", padding: "12px", borderRadius: "10px", backgroundColor: "#080B16" }}>
-              <p style={{ margin: "0 0 8px", fontSize: "13px" }}>
-                Fragmentos listos: {selectedSegments.length} · Cuentas TikTok: {selectedTikTokAccounts.join(", ") || "Ninguna"}
-              </p>
-              <button
-                type="button"
-                onClick={() =>
-                  setPublishError("La publicación directa requiere conectar las credenciales OAuth de TikTok/Meta.")
-                }
-                style={{
-                  padding: "9px 16px",
-                  borderRadius: "8px",
-                  backgroundColor: "#00F2FE",
-                  color: "#05070D",
-                  fontWeight: 800,
-                  border: "none",
-                  cursor: "pointer",
-                }}
-              >
-                Confirmar y publicar
-              </button>
-              {publishError && <p style={{ color: "#FF6B8B", fontSize: "12px", marginTop: "8px" }}>{publishError}</p>}
-            </div>
-          )}
-        </section>
+      {tab === "generate" && (
+        <>
+          <GeneratorForm onStart={startGeneration} busy={genBusy} />
+          {currentJob && <ProgressPanel job={currentJob} />}
 
-        <section
-          style={{
-            padding: "18px",
-            borderRadius: "16px",
-            backgroundColor: "#0D1222",
-            border: "1px solid rgba(255,255,255,0.08)",
-          }}
-        >
-          <h2 style={{ margin: "0 0 12px", fontSize: "17px", fontWeight: 800 }}>Historial</h2>
-          {historyLoading ? (
-            <p style={{ color: "#94A3B8", fontSize: "13px" }}>Cargando historial...</p>
-          ) : history.length === 0 ? (
-            <p style={{ color: "#94A3B8", fontSize: "13px" }}>Aún no hay generaciones guardadas.</p>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              {history.map((item) => (
-                <div
-                  key={item.job_id}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                    padding: "10px 12px",
-                    borderRadius: "10px",
-                    backgroundColor: "#080B16",
-                    border: "1px solid rgba(255,255,255,0.08)",
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: "13px", fontWeight: 700 }}>{item.url}</div>
-                    <div style={{ fontSize: "11px", color: "#94A3B8" }}>
-                      {formatDate(item.created_at)} · {item.clips?.length || 0} clips
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: "8px" }}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClips((item.clips || []).map((c: any, idx: number) => normalizeSingleClip(c, idx)));
-                        setSelectedHistory(item.job_id);
-                      }}
-                      style={{
-                        padding: "6px 12px",
-                        borderRadius: "7px",
-                        backgroundColor: "rgba(0,242,254,0.14)",
-                        border: "1px solid rgba(0,242,254,0.35)",
-                        color: "#00F2FE",
-                        fontSize: "12px",
-                        fontWeight: 700,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Abrir
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteHistoryItem(item.job_id)}
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: "7px",
-                        backgroundColor: "rgba(255,42,95,0.14)",
-                        border: "1px solid rgba(255,42,95,0.35)",
-                        color: "#FF6B8B",
-                        fontSize: "12px",
-                        cursor: "pointer",
-                      }}
-                    >
-                      Eliminar
-                    </button>
-                  </div>
+          {clips.length > 0 && (
+            <div className="neon-card p-3 space-y-2">
+              <h2 className="text-sm font-bold">Filtros</h2>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <input className="neon-input text-sm" placeholder="Buscar…"
+                       value={filterText} onChange={(e) => setFilterText(e.target.value)} />
+                <select className="neon-input text-sm" value={filterCategory}
+                        onChange={(e) => setFilterCategory(e.target.value)}>
+                  <option value="">Categoría: todas</option>
+                  {CATEGORIES.map((c) => (<option key={c} value={c}>{c}</option>))}
+                </select>
+                <select className="neon-input text-sm" value={sortBy}
+                        onChange={(e) => setSortBy(e.target.value as any)}>
+                  <option value="recent">Orden: recientes</option>
+                  <option value="score">Orden: score viral</option>
+                </select>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs opacity-70 whitespace-nowrap">Score mín</label>
+                  <input className="neon-input text-sm" type="number" min={0} max={100}
+                         value={minScore}
+                         onChange={(e) => setMinScore(Number(e.target.value) || 0)} />
                 </div>
-              ))}
+              </div>
             </div>
           )}
-        </section>
-      </div>
-    </main>
+
+          <div className="space-y-3">
+            {filteredClips.map((c) => (
+              <ClipCard key={c.filename} jobId={currentJob!.id} clip={c}
+                        analysisState={analysisMap[c.filename]} onAnalysis={onAnalysis}
+                        selected={selectedFilenames.has(c.filename)}
+                        onToggleSelect={() => toggleSelect(c.filename)} />
+            ))}
+            {clips.length > 0 && filteredClips.length === 0 && (
+              <p className="text-sm opacity-60">Ningún clip coincide con los filtros.</p>
+            )}
+          </div>
+        </>
+      )}
+
+      {tab === "live" && <LiveModule />}
+
+      {tab === "publish" && (
+        <PublicationsCenter
+          selectedClips={selectedClips}
+          jobId={currentJob?.id || null}
+          accounts={accounts}
+          onAccountsChanged={loadAccounts}
+        />
+      )}
+
+      {tab === "history" && (
+        <HistorySection items={history} onReopen={reopenJob} onDelete={deleteJob} />
+      )}
+
+      <footer className="text-center text-[11px] opacity-40 pt-6">
+        ClipVibe AI · cloud · sin simulaciones
+      </footer>
+    </div>
   );
 }
