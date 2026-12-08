@@ -20,7 +20,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # --- Deno (para que yt-dlp resuelva YouTube sin errores) ---
 RUN curl -fsSL https://deno.land/install.sh | sh -s -- -y \
-    && ln -sf /root/.deno/bin/deno /usr/local/bin/deno \
     && deno --version
 
 WORKDIR /app
