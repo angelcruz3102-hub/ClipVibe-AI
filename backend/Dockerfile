@@ -16,12 +16,11 @@ RUN curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir -U --pre "yt-dlp[default]"
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 
-RUN mkdir -p /app/temp_clips /app/live_captures
+RUN mkdir -p /app/data /app/outputs
 
 EXPOSE 8000
 
