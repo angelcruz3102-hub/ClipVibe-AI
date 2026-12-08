@@ -1,8 +1,16 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "ClipVibe AI — Viral Shorts & Live Capture",
-  description: "Convierte videos largos y directos en Shorts virales con análisis multiplataforma.",
+  title: "ClipVibe AI",
+  description: "Clips verticales virales con IA · 100% nube",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
+  themeColor: "#070910",
 };
 
 export default function RootLayout({
@@ -11,8 +19,16 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="es">
-      <body style={{ margin: 0, backgroundColor: "#070910", color: "#F1F5F9" }}>
+    <html lang="es" style={{ backgroundColor: "#070910", color: "#F1F5F9" }}>
+      <body
+        style={{
+          margin: 0,
+          backgroundColor: "#070910",
+          color: "#F1F5F9",
+          fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
+          WebkitFontSmoothing: "antialiased",
+        }}
+      >
         {children}
       </body>
     </html>
