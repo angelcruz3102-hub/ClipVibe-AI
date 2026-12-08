@@ -12,12 +12,17 @@ const isGithubPages = process.env.GITHUB_PAGES === "true";
 const repoName = process.env.REPO_NAME || "";
 
 const nextConfig = {
-  reactStrictMode: true,
-  poweredByHeader: false,
   output: "export",
+  trailingSlash: true,
+  basePath: isGithubPages && repoName ? `/${repoName}` : "",
+  assetPrefix: isGithubPages && repoName ? `/${repoName}/` : undefined,
   images: {
     unoptimized: true,
   },
+};
+
+export default nextConfig;
+
   // GitHub Pages sirve bajo /<repo>/ → basePath y assetPrefix
   basePath: isGithubPages && repoName ? `/${repoName}` : undefined,
   assetPrefix: isGithubPages && repoName ? `/${repoName}/` : undefined,
