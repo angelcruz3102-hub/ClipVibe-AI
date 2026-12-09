@@ -1,35 +1,16 @@
 """
-ClipVibe AI — Backend (v1.5.0 — Cloud Railway/Docker)
+ClipVibe AI — Backend (v1.6.1 — Cloud Railway/Docker)
 =====================================================================
 FastAPI + Uvicorn para despliegue 100% en la nube (Railway / Docker).
-Groq Whisper Turbo como motor principal de transcripción (ligero,
-sin torch ni faster-whisper obligatorios). Cookies de YouTube y proxy
-por variable de entorno. Compatibilidad total con yt-dlp en Linux
-usando remote_components=ejs:github y deno como js_runtime.
+Groq Whisper Turbo como motor principal de transcripción.
+Cookies de YouTube y proxy por variable de entorno.
+Gemini con header x-goog-api-key (compatible claves AQ.Ab8...).
+CORS con allow_origin_regex para GitHub Pages.
 
-Endpoints:
-  GET  /api/health
-  GET  /api/ai-status
-  GET  /api/auth/status
-  POST /api/login
-  POST /api/sign-url
-  POST /api/generate
-  GET  /api/progress/{job_id}
-  GET  /api/history
-  DELETE /api/history/{job_id}
-  GET  /api/analyze/{job_id}/{filename}          (GET/POST)
-  POST /api/render/{job_id}/{filename}
-  GET  /download/clip/{job_id}/{filename}
-  GET  /download/srt/{job_id}/{filename}
-  POST /api/live/start
-  GET  /api/live/status/{job_id}
-  GET  /api/live/segments/{job_id}
-  GET  /api/live/file/{job_id}/{filename}
-  POST /api/live/stop/{job_id}
-  GET  /api/live/analyze/{job_id}/{filename}     (GET/POST)
-  GET  /api/accounts
-  POST /api/accounts
-  DELETE /api/accounts/{acc_id}
+Cambios v1.6.1:
+  - print ENV_CHECK al inicio para diagnosticar variables en Railway.
+  - CORS: allow_origin_regex=https://.*\.github\.io (sin asterisco inválido).
+  - Gemini: x-goog-api-key en header en vez de ?key= en la URL.
 =====================================================================
 """
 
@@ -82,13 +63,20 @@ import requests as _requests
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
+# Bloque diagnóstico: imprime longitudes de variables críticas en los Deploy Logs.
+print(
+    "ENV_CHECK:",
+    {k: len(v) for k, v in os.environ.items() if any(x in k.upper() for x in ("GROQ", "GEMINI", "CORS"))},
+    flush=True,
+)
+
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
 APP_PASSWORD = (os.environ.get("APP_PASSWORD", "") or "").strip()
 
 CORS_ORIGINS_ENV = os.environ.get(
     "CORS_ORIGINS",
-    "http://localhost:3000,http://127.0.0.1:3000,https://*.github.io,capacitor://localhost,http://localhost,https://localhost",
+    "http://localhost:3000,http://127.0.0.1:3000,https://angelcruz3102-hub.github.io,capacitor://localhost,http://localhost,https://localhost",
 ).strip()
 CORS_ORIGINS = (
     ["*"]
@@ -177,12 +165,6 @@ log = logging.getLogger("clipvibe")
 
 # ========== 5. COOKIES DE YOUTUBE (Base64, blindado) ==========
 def _normalize_netscape_cookies(raw: bytes) -> bytes:
-    """
-    Normaliza un archivo de cookies Netscape:
-      - Elimina BOM.
-      - Asegura que la primera línea sea "# Netscape HTTP Cookie File".
-      - Conserva el resto de líneas tal cual (incluyendo comentarios #HttpOnly_).
-    """
     text = raw.decode("utf-8", "ignore").lstrip("\ufeff")
     lines = text.splitlines()
     cleaned = []
@@ -196,7 +178,6 @@ def _normalize_netscape_cookies(raw: bytes) -> bytes:
                 cleaned.append("# Netscape HTTP Cookie File")
                 header_set = True
                 continue
-            # Aceptar también si la primera línea ya es una cookie #HttpOnly_
             cleaned.append("# Netscape HTTP Cookie File")
             header_set = True
         cleaned.append(line)
@@ -208,7 +189,6 @@ def _normalize_netscape_cookies(raw: bytes) -> bytes:
 if YOUTUBE_COOKIES_B64 and not YT_COOKIES_FILE:
     _decoded_cookie = DATA_DIR / "youtube_cookies.txt"
     try:
-        # Limpieza de saltos de línea y espacios (Railway a veces los inyecta)
         _b64_clean = "".join(YOUTUBE_COOKIES_B64.split())
         _raw = base64.b64decode(_b64_clean, validate=False)
         _decoded_cookie.write_bytes(_normalize_netscape_cookies(_raw))
@@ -350,7 +330,7 @@ def startup_report() -> Dict[str, Any]:
 def _print_startup_banner():
     r = startup_report()
     log.info("=" * 62)
-    log.info("ClipVibe AI — Backend (v1.5.0 — Cloud)")
+    log.info("ClipVibe AI — Backend (v1.6.1 — Cloud)")
     log.info("=" * 62)
     for name in ("ffmpeg", "ffprobe", "yt-dlp", "deno"):
         ok = "OK " if r[name] else "FALTA"
@@ -697,7 +677,6 @@ def _ytdlp_format_selector() -> str:
 
 
 def _ytdlp_base_opts() -> Dict[str, Any]:
-    """Opciones comunes con compatibilidad total Docker/Linux."""
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -716,10 +695,8 @@ def _ytdlp_base_opts() -> Dict[str, Any]:
 
 
 def _ytdlp_cli_extra() -> List[str]:
-    """Extras CLI para cuando usamos yt-dlp como subproceso."""
     extra: List[str] = ["--remote-components", "ejs:github"]
     if DENO_BIN:
-        # Indicar a yt-dlp dónde encontrar deno (sin comillas problemáticas)
         extra += ["--extractor-args", "youtube:player_client=deno"]
     if YOUTUBE_PROXY:
         extra += ["--proxy", YOUTUBE_PROXY]
@@ -821,7 +798,6 @@ def _can_import_ytdlp() -> bool:
 
 # ========== 11. TRANSCRIPCIÓN (Groq Whisper Turbo + fallback local opcional) ==========
 def get_whisper_model():
-    """Importación perezosa de faster-whisper. Solo si está instalado."""
     global _WHISPER_MODEL_INSTANCE
     with _WHISPER_LOCK:
         if _WHISPER_MODEL_INSTANCE is None:
@@ -845,7 +821,6 @@ def get_whisper_model():
 
 
 def _extract_mp3_16k_mono(media_path: Path) -> Optional[Path]:
-    """MP3 mono 48 kbps 16 kHz para entrar en el límite de 25 MB de Groq."""
     if not FFMPEG_BIN:
         return None
     mp3_path = media_path.with_name(f"{media_path.stem}_16k_{uuid.uuid4().hex[:6]}.mp3")
@@ -1171,11 +1146,18 @@ def _sanitize_clips(raw_clips, total_duration, min_duration=20.0, max_duration=6
     return clean
 
 
-def _gemini_generate_json(prompt, max_output_tokens=4096) -> Optional[Dict[str, Any]]:
+# Bloque corregido: x-goog-api-key en header en lugar de ?key= en URL
+def _gemini_generate_json(prompt: str, max_output_tokens: int = 4096) -> Optional[Dict[str, Any]]:
     if not GEMINI_API_KEY:
         return None
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}")
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY,
+    }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -1185,7 +1167,7 @@ def _gemini_generate_json(prompt, max_output_tokens=4096) -> Optional[Dict[str, 
         },
     }
     try:
-        r = _requests.post(url, json=payload, timeout=60)
+        r = _requests.post(url, headers=headers, json=payload, timeout=60)
         if r.status_code != 200:
             log.warning(f"Gemini HTTP {r.status_code}: {r.text[:200]}")
             return None
@@ -2051,10 +2033,13 @@ def list_live_segments(job_id):
 
 
 # ========== 18. FASTAPI APP + MIDDLEWARE ==========
-app = FastAPI(title="ClipVibe AI", version="1.5.0")
+app = FastAPI(title="ClipVibe AI", version="1.6.1")
+
+# Bloque corregido: allow_origin_regex para subdominios de GitHub Pages
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
+    allow_origin_regex=r"https://.*\.github\.io",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Range", "X-App-Password"],
